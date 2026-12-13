@@ -45,3 +45,69 @@ def test_interfaces_are_abstract_base_classes():
     for cls in (CaptureSource, CardRecognizer, StrategyEngine, AssistantObserver):
         assert hasattr(cls, "__abstractmethods__")
         assert len(cls.__abstractmethods__) > 0
+
+
+def test_classify_standard_moves():
+    from collections import Counter
+    from doudizhu_copilot.rules import MoveType, classify_move
+
+    assert classify_move([]).move_type == MoveType.PASS
+    assert classify_move([Rank.THREE]).move_type == MoveType.SINGLE
+    assert classify_move([Rank.FOUR, Rank.FOUR]).move_type == MoveType.PAIR
+    assert classify_move([Rank.FIVE, Rank.FIVE, Rank.FIVE]).move_type == MoveType.TRIPLE
+    assert classify_move([Rank.FIVE, Rank.FIVE, Rank.FIVE, Rank.THREE]).move_type == MoveType.TRIPLE_SINGLE
+    assert classify_move([Rank.FIVE, Rank.FIVE, Rank.FIVE, Rank.THREE, Rank.THREE]).move_type == MoveType.TRIPLE_PAIR
+    assert classify_move([Rank.THREE, Rank.FOUR, Rank.FIVE, Rank.SIX, Rank.SEVEN]).move_type == MoveType.STRAIGHT
+    assert classify_move([Rank.Q, Rank.K, Rank.A, Rank.TWO, Rank.THREE]) is None
+    assert classify_move([Rank.THREE, Rank.THREE, Rank.FOUR, Rank.FOUR, Rank.FIVE, Rank.FIVE]).move_type == MoveType.DOUBLE_STRAIGHT
+    assert classify_move([Rank.THREE] * 3 + [Rank.FOUR] * 3).move_type == MoveType.AIRPLANE
+    assert classify_move([Rank.THREE] * 3 + [Rank.FOUR] * 3 + [Rank.SEVEN, Rank.EIGHT]).move_type == MoveType.AIRPLANE_SINGLES
+    assert classify_move([Rank.THREE] * 3 + [Rank.FOUR] * 3 + [Rank.SEVEN, Rank.SEVEN, Rank.EIGHT, Rank.EIGHT]).move_type == MoveType.AIRPLANE_PAIRS
+    assert classify_move([Rank.SIX] * 4 + [Rank.THREE, Rank.FOUR]).move_type == MoveType.FOUR_TWO_SINGLES
+    assert classify_move([Rank.SIX] * 4 + [Rank.THREE, Rank.THREE, Rank.FOUR, Rank.FOUR]).move_type == MoveType.FOUR_TWO_PAIRS
+    assert classify_move([Rank.SEVEN] * 4).move_type == MoveType.BOMB
+    assert classify_move([Rank.BLACK_JOKER, Rank.RED_JOKER]).move_type == MoveType.ROCKET
+
+
+def test_can_beat_hierarchy():
+    from doudizhu_copilot.rules import can_beat
+
+    assert can_beat([Rank.FIVE], [Rank.FOUR])
+    assert not can_beat([Rank.FOUR], [Rank.FIVE])
+    assert can_beat([Rank.THREE] * 4, [Rank.RED_JOKER])
+    assert can_beat([Rank.FOUR] * 4, [Rank.THREE] * 4)
+    assert not can_beat([Rank.THREE] * 4, [Rank.FOUR] * 4)
+    assert can_beat([Rank.BLACK_JOKER, Rank.RED_JOKER], [Rank.TWO] * 4)
+    assert not can_beat([Rank.TWO] * 4, [Rank.BLACK_JOKER, Rank.RED_JOKER])
+    assert not can_beat([Rank.FOUR, Rank.FIVE, Rank.SIX, Rank.SEVEN, Rank.EIGHT, Rank.NINE], [Rank.THREE, Rank.FOUR, Rank.FIVE, Rank.SIX, Rank.SEVEN])
+
+
+def test_generate_legal_moves_free_lead_never_includes_pass():
+    from collections import Counter
+    from doudizhu_copilot.rules import generate_legal_moves
+
+    hand = Counter([Rank.THREE, Rank.THREE, Rank.FOUR, Rank.FIVE, Rank.SIX, Rank.SEVEN])
+    moves = generate_legal_moves(hand, target=None)
+    assert () not in moves
+    assert (Rank.THREE,) in moves
+    assert (Rank.THREE, Rank.THREE) in moves
+    assert (Rank.THREE, Rank.FOUR, Rank.FIVE, Rank.SIX, Rank.SEVEN) in moves
+
+
+def test_generate_legal_moves_following_target():
+    from collections import Counter
+    from doudizhu_copilot.rules import generate_legal_moves
+
+    hand = Counter(
+        [Rank.THREE, Rank.THREE, Rank.FOUR, Rank.FOUR, Rank.FIVE, Rank.FIVE]
+        + [Rank.TWO] * 4
+        + [Rank.BLACK_JOKER, Rank.RED_JOKER]
+    )
+    moves = set(generate_legal_moves(hand, target=[Rank.K]))
+    assert () in moves
+    assert (Rank.TWO,) in moves
+    assert (Rank.BLACK_JOKER,) in moves
+    assert (Rank.RED_JOKER,) in moves
+    assert (Rank.TWO, Rank.TWO, Rank.TWO, Rank.TWO) in moves
+    assert (Rank.BLACK_JOKER, Rank.RED_JOKER) in moves
+    assert (Rank.THREE,) not in moves
