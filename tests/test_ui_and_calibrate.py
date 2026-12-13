@@ -1,0 +1,69 @@
+import os
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from doudizhu_copilot.models import (
+    FULL_DECK,
+    BidAdvice,
+    GamePhase,
+    GameState,
+    MoveOption,
+    MoveRecommendation,
+    Rank,
+    Role,
+    Seat,
+)
+from doudizhu_copilot.tools.calibrate import save_template_crop
+
+
+def test_save_template_crop_writes_expected_png(tmp_path: Path):
+    frame = np.zeros((200, 300, 3), dtype=np.uint8)
+    frame[50:80, 100:124] = (10, 120, 230)
+    out = tmp_path / "hand" / "A_red.png"
+    save_template_crop(frame, (100, 50, 24, 30), out)
+    assert out.exists()
+    loaded = cv2.imread(str(out), cv2.IMREAD_COLOR)
+    assert loaded.shape == (30, 24, 3)
+    assert tuple(loaded[5, 5].tolist()) == (10, 120, 230)
+
+
+def test_overlay_window_updates_card_counter_and_advice_headless():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from doudizhu_copilot.ui.overlay import PySide6OverlayWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = PySide6OverlayWindow()
+
+    rem = FULL_DECK.copy()
+    rem[Rank.RED_JOKER] = 0
+    rem[Rank.TWO] = 2
+    state = GameState(
+        phase=GamePhase.PLAYING,
+        landlord_seat=Seat.SELF,
+        my_role=Role.LANDLORD,
+        remaining_cards=rem,
+        hand_counts={Seat.SELF: 18, Seat.RIGHT: 16, Seat.LEFT: 15},
+        bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+        active_seat=Seat.SELF,
+    )
+    rec = MoveRecommendation(
+        best_move=(Rank.FIVE, Rank.SIX, Rank.SEVEN, Rank.EIGHT, Rank.NINE),
+        win_rate=0.72,
+        alternatives=(
+            MoveOption((Rank.FIVE, Rank.SIX, Rank.SEVEN, Rank.EIGHT, Rank.NINE), 0.72, 0.44),
+            MoveOption((Rank.TEN,), 0.58, 0.16),
+        ),
+    )
+    bid = BidAdvice(score=82, action="叫地主 / 抢地主", reason="王炸、2张2")
+
+    win.apply_state_update(state, rec, bid)
+    assert win.counter_labels[Rank.RED_JOKER].text() == "0"
+    assert win.counter_labels[Rank.TWO].text() == "2"
+    assert "5-6-7-8-9" in win.best_move_label.text()
+    assert "72%" in win.win_rate_label.text()
+    assert "16" in win.seat_status_label.text()
+    win.close()
+    app.processEvents()
