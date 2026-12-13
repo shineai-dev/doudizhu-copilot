@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import shutil
+import subprocess
+import time
+from typing import Literal
+
+import cv2
+import mss
+import numpy as np
+
+from doudizhu_copilot.interfaces import CaptureSource
+from doudizhu_copilot.models import Frame
+
+
+class CaptureError(RuntimeError):
+    """Raised when screen mirroring or window capture cannot start."""
+
+
+@dataclass(frozen=True)
+class ScrcpyConnectionConfig:
+    mode: Literal["usb", "wifi"] = "usb"
+    wifi_address: str | None = None
+    window_title: str = "doudizhu-copilot-scrcpy"
+    target_size: tuple[int, int] = (1280, 720)
+    sample_fps: float = 8.0
+    scrcpy_path: str | None = None
+    adb_path: str | None = None
+    startup_timeout_sec: float = 8.0
+    attach_existing: bool = False
+
+
+class ScrcpyCapture(CaptureSource):
+    """Captures an Android phone via USB/WiFi scrcpy and Win32 window client rect."""
+
+    def __init__(self, config: ScrcpyConnectionConfig) -> None:
+        self.config = config
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._sct: mss.mss | None = None
+        self._last_capture_time: float = 0.0
+
+    def _resolve_binary(self, name: str, override: str | None) -> str:
+        if override:
+            return override
+        found = shutil.which(name)
+        if not found:
+            raise CaptureError(
+                f"Required tool '{name}' was not found on PATH. "
+                "Install scrcpy (which bundles adb), e.g. `winget install Genymobile.scrcpy`, "
+                "or pass an explicit path in ScrcpyConnectionConfig."
+            )
+        return found
+
+    def _find_window_rect(self, title: str) -> tuple[int, int, int, int] | None:
+        try:
+            import win32gui  # type: ignore
+        except ImportError as exc:
+            raise CaptureError("pywin32 is required for Windows window capture.") from exc
+
+        hwnd = win32gui.FindWindow(None, title)
+        if not hwnd or not win32gui.IsWindowVisible(hwnd):
+            return None
+        left, top, right, bottom = win32gui.GetClientRect(hwnd)
+        w = right - left
+        h = bottom - top
+        if w <= 0 or h <= 0:
+            return None
+        screen_left, screen_top = win32gui.ClientToScreen(hwnd, (0, 0))
+        return (screen_left, screen_top, w, h)
+
+    def start(self) -> None:
+        if not self.config.attach_existing:
+            scrcpy_bin = self._resolve_binary("scrcpy", self.config.scrcpy_path)
+            cmd = [scrcpy_bin, "--window-title", self.config.window_title, "--no-audio"]
+
+            if self.config.mode == "wifi":
+                if not self.config.wifi_address:
+                    raise CaptureError("wifi_address (e.g. '192.168.1.5:5555') is required in wifi mode.")
+                adb_bin = self._resolve_binary("adb", self.config.adb_path)
+                addr = self.config.wifi_address
+                if ":" not in addr:
+                    addr = f"{addr}:5555"
+                res = subprocess.run(
+                    [adb_bin, "connect", addr],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if res.returncode != 0 or "unable to connect" in (res.stdout + res.stderr).lower():
+                    raise CaptureError(f"Failed to connect via ADB WiFi to {addr}: {res.stdout or res.stderr}")
+                cmd.extend(["-s", addr])
+
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            deadline = time.monotonic() + self.config.startup_timeout_sec
+            while time.monotonic() < deadline:
+                if self._proc.poll() is not None:
+                    raise CaptureError(f"scrcpy exited unexpectedly with code {self._proc.returncode}.")
+                if self._find_window_rect(self.config.window_title) is not None:
+                    break
+                time.sleep(0.15)
+            else:
+                self.stop()
+                raise CaptureError(
+                    f"Timed out waiting for scrcpy window '{self.config.window_title}'. "
+                    "Check USB debugging / WiFi ADB authorization on the phone."
+                )
+
+        self._sct = mss.mss()
+        self._last_capture_time = 0.0
+
+    def get_frame(self) -> Frame | None:
+        if self._sct is None:
+            return None
+        if self._proc is not None and self._proc.poll() is not None:
+            return None
+
+        min_interval = 1.0 / max(1.0, self.config.sample_fps)
+        now = time.monotonic()
+        if self._last_capture_time > 0 and (now - self._last_capture_time) < min_interval:
+            time.sleep(min_interval - (now - self._last_capture_time))
+
+        rect = self._find_window_rect(self.config.window_title)
+        if rect is None:
+            return None
+
+        left, top, width, height = rect
+        raw = np.asarray(
+            self._sct.grab({"left": left, "top": top, "width": width, "height": height})
+        )
+        bgr = raw[:, :, :3].copy()
+        tw, th = self.config.target_size
+        if (width, height) != (tw, th):
+            interp = cv2.INTER_AREA if width > tw else cv2.INTER_LINEAR
+            bgr = cv2.resize(bgr, (tw, th), interpolation=interp)
+
+        self._last_capture_time = time.monotonic()
+        return Frame(image=bgr, timestamp=self._last_capture_time, source_size=(width, height))
+
+    def stop(self) -> None:
+        if self._sct is not None:
+            try:
+                self._sct.close()
+            except Exception:
+                pass
+            self._sct = None
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+            self._proc = None
