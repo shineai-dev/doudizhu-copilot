@@ -47,6 +47,18 @@ def run_copilot(argv: list[str] | None = None) -> int:
         if p is not None:
             p.reset_round()
 
+    def _create_preview_capture(mode: str, target: str):
+        cur_layout = layout_holder["layout"]
+        if mode == "wifi":
+            if not target:
+                raise RuntimeError("请先填写手机 WiFi IP:端口")
+            return ScrcpyCapture(
+                ScrcpyConnectionConfig(mode="wifi", wifi_address=target, target_size=cur_layout.reference_size)
+            )
+        if mode == "usb":
+            return ScrcpyCapture(ScrcpyConnectionConfig(mode="usb", target_size=cur_layout.reference_size))
+        return None
+
     def _fetch_phone_previews(mode: str, target: str, cache_dir: Path) -> list[Path]:
         serial = target if (mode == "wifi" and target) else None
         remote_paths = list_recent_phone_screenshots(device_serial=serial, limit=8)
@@ -103,6 +115,7 @@ def run_copilot(argv: list[str] | None = None) -> int:
         on_start=_start,
         on_stop=_stop,
         on_reset=_reset,
+        on_create_preview_capture=_create_preview_capture,
         on_fetch_phone_previews=_fetch_phone_previews,
         on_run_auto_calibrate=_run_auto_calibrate,
         layout_config=layout_holder["layout"],

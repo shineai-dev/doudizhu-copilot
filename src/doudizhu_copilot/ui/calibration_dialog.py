@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from doudizhu_copilot.interfaces import CaptureSource
 from doudizhu_copilot.models import Frame
 
 
@@ -98,8 +99,9 @@ class CalibrationDialog(QDialog):
         target: str,
         shots_dir: Path,
         get_latest_frame: Callable[[], Frame | None],
-        fetch_phone_previews: Callable[[str, str, Path], list[Path]] | None,
-        run_auto_calibrate: Callable[[list[Path]], str] | None,
+        create_preview_capture: Callable[[str, str], CaptureSource | None] | None = None,
+        fetch_phone_previews: Callable[[str, str, Path], list[Path]] | None = None,
+        run_auto_calibrate: Callable[[list[Path]], str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -107,11 +109,14 @@ class CalibrationDialog(QDialog):
         self._target = target
         self._shots_dir = shots_dir
         self._get_latest_frame = get_latest_frame
+        self._create_preview_capture = create_preview_capture
+        self._preview_capture: CaptureSource | None = None
         self._fetch_phone_previews = fetch_phone_previews
         self._run_auto_calibrate = run_auto_calibrate
 
         self.setWindowTitle(f"机型自动适配（当前连接: {mode.upper()}）")
-        self.resize(800, 500)
+        self.resize(780, 500)
+        self.move(990, 40)
 
         root = QVBoxLayout(self)
 
@@ -163,6 +168,29 @@ class CalibrationDialog(QDialog):
         self._f9_shortcut.activated.connect(self._handle_snapshot)
 
         self.refresh_gallery()
+        self._ensure_preview_mirror()
+
+    def _ensure_preview_mirror(self) -> None:
+        """Open a live scrcpy mirror automatically if the main pipeline isn't already running."""
+        if self._get_latest_frame() is not None or self._create_preview_capture is None:
+            return
+        try:
+            cap = self._create_preview_capture(self._mode, self._target)
+            if cap is not None:
+                cap.start()
+                self._preview_capture = cap
+                self.status_label.setText(self.status_label.text() + " | 投屏已打开，随时按 F9 截帧")
+        except Exception as exc:
+            self.status_label.setText(f"投屏未自动打开（{exc}），仍可使用 ADB 选图")
+
+    def done(self, result: int) -> None:
+        if self._preview_capture is not None:
+            try:
+                self._preview_capture.stop()
+            except Exception:
+                pass
+            self._preview_capture = None
+        super().done(result)
 
     def refresh_gallery(self) -> None:
         previously_unchecked = {
@@ -240,8 +268,10 @@ class CalibrationDialog(QDialog):
 
     def _handle_snapshot(self) -> None:
         frame = self._get_latest_frame()
+        if frame is None and self._preview_capture is not None:
+            frame = self._preview_capture.get_frame()
         if frame is None:
-            QMessageBox.information(self, "提示", "当前暂无实时投屏画面，请先在主窗口点击「开始分析」打开投屏后再按 F9 截帧。")
+            QMessageBox.information(self, "提示", "当前未获取到投屏画面，请确认手机已连接 USB/WiFi。")
             return
         self._shots_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]

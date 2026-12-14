@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from doudizhu_copilot.interfaces import AssistantObserver
+from doudizhu_copilot.interfaces import AssistantObserver, CaptureSource
 from doudizhu_copilot.models import (
     RANK_DESC_ORDER,
     BidAdvice,
@@ -90,6 +90,7 @@ class PySide6OverlayWindow(QWidget):
         on_start: Callable[[str, str], bool | None] | None = None,
         on_stop: Callable[[], None] | None = None,
         on_reset: Callable[[], None] | None = None,
+        on_create_preview_capture: Callable[[str, str], CaptureSource | None] | None = None,
         on_fetch_phone_previews: Callable[[str, str, Path], list[Path]] | None = None,
         on_run_auto_calibrate: Callable[[list[Path]], str] | None = None,
         layout_config: LayoutConfig | None = None,
@@ -100,6 +101,7 @@ class PySide6OverlayWindow(QWidget):
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_reset = on_reset
+        self._on_create_preview_capture = on_create_preview_capture
         self._on_fetch_phone_previews = on_fetch_phone_previews
         self._on_run_auto_calibrate = on_run_auto_calibrate
         self._layout_config = layout_config or LayoutConfig.default_happy_doudizhu()
@@ -279,7 +281,8 @@ class PySide6OverlayWindow(QWidget):
             mode=mode,
             target=target,
             shots_dir=self._shots_dir,
-            get_latest_frame=lambda: self._latest_frame,
+            get_latest_frame=lambda: self._latest_frame if self._is_running else None,
+            create_preview_capture=self._on_create_preview_capture,
             fetch_phone_previews=self._on_fetch_phone_previews,
             run_auto_calibrate=self._on_run_auto_calibrate,
             parent=self,

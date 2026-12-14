@@ -153,3 +153,41 @@ def test_overlay_adapt_button_state_and_calibration_dialog_subset_preview(tmp_pa
     assert len(dlg.selected_paths()) == 2
     dlg.close()
     app.processEvents()
+
+
+def test_calibration_dialog_auto_opens_and_closes_preview_capture(tmp_path: Path):
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from doudizhu_copilot.interfaces import CaptureSource
+    from doudizhu_copilot.ui.calibration_dialog import CalibrationDialog
+
+    class _FakePreview(CaptureSource):
+        def __init__(self):
+            self.started = False
+            self.stopped = False
+
+        def start(self) -> None:
+            self.started = True
+
+        def get_frame(self) -> Frame | None:
+            return Frame(image=np.full((720, 1280, 3), 66, dtype=np.uint8), timestamp=1.0, source_size=(1280, 720))
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    app = QApplication.instance() or QApplication([])
+    fake_cap = _FakePreview()
+    dlg = CalibrationDialog(
+        mode="wifi",
+        target="10.200.1.231:39013",
+        shots_dir=tmp_path / "shots",
+        get_latest_frame=lambda: None,
+        create_preview_capture=lambda m, t: fake_cap,
+    )
+    assert fake_cap.started is True
+    dlg._handle_snapshot()
+    assert dlg.list_widget.count() == 1
+    dlg.done(0)
+    assert fake_cap.stopped is True
+    app.processEvents()
