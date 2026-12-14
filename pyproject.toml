@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "doudizhu-copilot"
+version = "0.1.0"
+description = "Modular real-time Android Dou Dizhu screen-mirroring, card-counting, and AI recommendation assistant"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python>=4.9",
+    "mss>=9.0",
+    "PySide6-Essentials>=6.7",
+    "torch>=2.2",
+    "pywin32>=306; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+doudizhu-copilot = "doudizhu_copilot.ui.main:run_copilot"
+doudizhu-calibrate = "doudizhu_copilot.tools.calibrate:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/doudizhu_copilot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

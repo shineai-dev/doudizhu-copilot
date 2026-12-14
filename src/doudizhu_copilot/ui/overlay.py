@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from doudizhu_copilot.interfaces import AssistantObserver
+from doudizhu_copilot.models import (
+    RANK_DESC_ORDER,
+    BidAdvice,
+    Frame,
+    FrameObservation,
+    GamePhase,
+    GameState,
+    MoveRecommendation,
+    Rank,
+    Role,
+    Seat,
+)
+from doudizhu_copilot.recognition.layout import LayoutConfig
+from doudizhu_copilot.tools.calibrate import draw_debug_overlay
+
+
+def format_cards(cards: Sequence[Rank]) -> str:
+    if not cards:
+        return "不出 (PASS)"
+    labels = {Rank.RED_JOKER: "大王", Rank.BLACK_JOKER: "小王"}
+    return "-".join(labels.get(c, c.value) for c in cards)
+
+
+class PySide6OverlayWindow(QWidget):
+    """Always-on-top compact side panel showing card counter, seat status, and AI advice."""
+
+    state_signal = Signal(object, object, object, object, object)
+    error_signal = Signal(str)
+
+    def __init__(
+        self,
+        on_start: Callable[[str, str], None] | None = None,
+        on_stop: Callable[[], None] | None = None,
+        on_reset: Callable[[], None] | None = None,
+        on_resync: Callable[[list[Rank]], None] | None = None,
+        layout_config: LayoutConfig | None = None,
+    ) -> None:
+        super().__init__()
+        self._on_start = on_start
+        self._on_stop = on_stop
+        self._on_reset = on_reset
+        self._on_resync = on_resync
+        self._layout_config = layout_config or LayoutConfig.default_happy_doudizhu()
+
+        self.setWindowTitle("doudizhu-copilot")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        self.setMinimumWidth(420)
+        self.move(1000, 40)
+
+        root = QVBoxLayout(self)
+
+        # 1. Source & Controls
+        ctrl_box = QGroupBox("连接与控制")
+        ctrl_layout = QVBoxLayout(ctrl_box)
+        row1 = QHBoxLayout()
+        self.source_combo = QComboBox()
+        self.source_combo.addItems(["USB 投屏 (scrcpy)", "WiFi 投屏 (ADB)", "本地录屏 (MP4)"])
+        self.source_input = QLineEdit()
+        self.source_input.setPlaceholderText("WiFi IP:5555 或 MP4 路径")
+        self.browse_btn = QPushButton("选择文件")
+        self.browse_btn.clicked.connect(self._browse_video)
+        row1.addWidget(self.source_combo)
+        row1.addWidget(self.source_input)
+        row1.addWidget(self.browse_btn)
+
+        row2 = QHBoxLayout()
+        self.start_btn = QPushButton("开始分析")
+        self.stop_btn = QPushButton("停止")
+        self.reset_btn = QPushButton("新局重置")
+        self.resync_btn = QPushButton("重同步手牌")
+        self.debug_checkbox = QCheckBox("调试视图")
+        self.start_btn.clicked.connect(self._handle_start)
+        self.stop_btn.clicked.connect(self._handle_stop)
+        self.reset_btn.clicked.connect(self._handle_reset)
+        self.resync_btn.clicked.connect(self._handle_resync)
+        row2.addWidget(self.start_btn)
+        row2.addWidget(self.stop_btn)
+        row2.addWidget(self.reset_btn)
+        row2.addWidget(self.resync_btn)
+        row2.addWidget(self.debug_checkbox)
+
+        ctrl_layout.addLayout(row1)
+        ctrl_layout.addLayout(row2)
+        root.addWidget(ctrl_box)
+
+        # 2. Card Counter Grid
+        counter_box = QGroupBox("记牌器（未知剩余牌）")
+        grid = QGridLayout(counter_box)
+        self.counter_labels: dict[Rank, QLabel] = {}
+        display_names = {Rank.RED_JOKER: "大王", Rank.BLACK_JOKER: "小王"}
+        for idx, rank in enumerate(RANK_DESC_ORDER):
+            name_lbl = QLabel(display_names.get(rank, rank.value))
+            name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            name_lbl.setStyleSheet("font-weight: bold;")
+            val_lbl = QLabel("1" if rank in (Rank.RED_JOKER, Rank.BLACK_JOKER) else "4")
+            val_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            grid.addWidget(name_lbl, 0, idx)
+            grid.addWidget(val_lbl, 1, idx)
+            self.counter_labels[rank] = val_lbl
+        root.addWidget(counter_box)
+
+        # 3. Seat & Phase Status
+        status_box = QGroupBox("局势状态")
+        status_layout = QVBoxLayout(status_box)
+        self.seat_status_label = QLabel("阶段: IDLE | 上家: -- | 下家: -- | 底牌: --")
+        status_layout.addWidget(self.seat_status_label)
+        root.addWidget(status_box)
+
+        # 4. AI Recommendation
+        ai_box = QGroupBox("AI 最佳打法建议")
+        ai_layout = QVBoxLayout(ai_box)
+        self.win_rate_label = QLabel("预估胜率: --")
+        self.best_move_label = QLabel("▶ 推荐: 等待轮到己方出牌...")
+        self.best_move_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #0a7d32;")
+        self.alternatives_label = QLabel("备选: --")
+        self.bid_label = QLabel("叫地主参考: --")
+        ai_layout.addWidget(self.win_rate_label)
+        ai_layout.addWidget(self.best_move_label)
+        ai_layout.addWidget(self.alternatives_label)
+        ai_layout.addWidget(self.bid_label)
+        root.addWidget(ai_box)
+
+        # 5. Optional Debug Preview & Status Message
+        self.debug_preview = QLabel()
+        self.debug_preview.setVisible(False)
+        self.debug_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.debug_checkbox.toggled.connect(self.debug_preview.setVisible)
+        root.addWidget(self.debug_preview)
+
+        self.status_msg_label = QLabel("就绪")
+        self.status_msg_label.setStyleSheet("color: #666;")
+        root.addWidget(self.status_msg_label)
+
+        self.state_signal.connect(self.apply_state_update)
+        self.error_signal.connect(self._show_error)
+
+    def _browse_video(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "选择对局录屏", "samples", "Video Files (*.mp4 *.mov *.avi)")
+        if path:
+            self.source_combo.setCurrentIndex(2)
+            self.source_input.setText(path)
+
+    def _handle_start(self) -> None:
+        idx = self.source_combo.currentIndex()
+        mode = ("usb", "wifi", "video")[idx]
+        if self._on_start:
+            self._on_start(mode, self.source_input.text().strip())
+
+    def _handle_stop(self) -> None:
+        if self._on_stop:
+            self._on_stop()
+
+    def _handle_reset(self) -> None:
+        if self._on_reset:
+            self._on_reset()
+
+    def _handle_resync(self) -> None:
+        if not self._on_resync:
+            return
+        text, ok = QInputDialog.getText(
+            self,
+            "重同步手牌",
+            "输入当前手牌（空格分隔，如: R B 2 A K Q J 10 9 8 7 6 5 4 3）:",
+        )
+        if not ok or not text.strip():
+            return
+        try:
+            ranks = [Rank.from_str(tok) for tok in text.strip().split()]
+        except ValueError as exc:
+            self._show_error(str(exc))
+            return
+        self._on_resync(ranks)
+
+    def _show_error(self, message: str) -> None:
+        self.status_msg_label.setText(f"错误: {message}")
+        self.status_msg_label.setStyleSheet("color: #c62828;")
+
+    def apply_state_update(
+        self,
+        state: GameState,
+        recommendation: MoveRecommendation | None,
+        bid_advice: BidAdvice | None,
+        frame: Frame | None = None,
+        observation: FrameObservation | None = None,
+    ) -> None:
+        for rank, lbl in self.counter_labels.items():
+            cnt = state.remaining_cards.get(rank, 0)
+            lbl.setText(str(cnt))
+            lbl.setStyleSheet("color: #999;" if cnt == 0 else "color: #111; font-weight: bold;")
+
+        ll = state.landlord_seat
+        left_role = "地主" if ll == Seat.LEFT else ("农民" if ll else "--")
+        right_role = "地主" if ll == Seat.RIGHT else ("农民" if ll else "--")
+        bottom_txt = format_cards(state.bottom_cards) if state.bottom_cards else "--"
+        turn_txt = state.active_seat.value if state.active_seat else "--"
+        self.seat_status_label.setText(
+            f"阶段: {state.phase.value} | 回合: {turn_txt} | "
+            f"上家({left_role}): {state.hand_counts.get(Seat.LEFT, 0)}张 | "
+            f"下家({right_role}): {state.hand_counts.get(Seat.RIGHT, 0)}张 | 底牌: {bottom_txt}"
+        )
+
+        if bid_advice is not None:
+            self.bid_label.setText(f"叫地主参考: {bid_advice.action}（评分 {bid_advice.score}/100，{bid_advice.reason}）")
+        else:
+            self.bid_label.setText("叫地主参考: --")
+
+        if recommendation is not None:
+            pct = int(round(recommendation.win_rate * 100))
+            self.win_rate_label.setText(f"预估胜率: {pct}% ({recommendation.engine_name})")
+            self.best_move_label.setText(f"▶ 推荐: {format_cards(recommendation.best_move)}")
+            alts = [
+                f"{format_cards(opt.cards)} ({int(round(opt.win_rate * 100))}%)"
+                for opt in recommendation.alternatives[1:]
+            ]
+            self.alternatives_label.setText("备选: " + (" | ".join(alts) if alts else "--"))
+        elif state.phase == GamePhase.PLAYING:
+            self.win_rate_label.setText("预估胜率: --")
+            self.best_move_label.setText("▶ 等待轮到己方出牌...")
+            self.alternatives_label.setText("备选: --")
+        else:
+            self.win_rate_label.setText("预估胜率: --")
+            self.best_move_label.setText("▶ 推荐: 等待对局开始...")
+            self.alternatives_label.setText("备选: --")
+
+        if self.debug_checkbox.isChecked() and frame is not None:
+            boxes = observation.debug_boxes if observation else ()
+            vis = draw_debug_overlay(frame.image, self._layout_config, boxes)
+            rgb = vis[:, :, ::-1].copy()
+            h, w, ch = rgb.shape
+            qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
+            pix = QPixmap.fromImage(qimg).scaledToWidth(400, Qt.TransformationMode.SmoothTransformation)
+            self.debug_preview.setPixmap(pix)
+
+
+class QtObserverBridge(AssistantObserver):
+    """Thread-safe AssistantObserver bridge emitting signals to PySide6OverlayWindow."""
+
+    def __init__(self, window: PySide6OverlayWindow) -> None:
+        self._window = window
+
+    def on_state_update(
+        self,
+        state: GameState,
+        recommendation: MoveRecommendation | None,
+        bid_advice: BidAdvice | None,
+        frame: Frame | None = None,
+        observation: FrameObservation | None = None,
+    ) -> None:
+        self._window.state_signal.emit(state, recommendation, bid_advice, frame, observation)
+
+    def on_error(self, message: str) -> None:
+        self._window.error_signal.emit(message)
