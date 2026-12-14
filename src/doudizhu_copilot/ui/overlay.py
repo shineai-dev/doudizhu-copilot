@@ -1,26 +1,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from datetime import datetime
 import json
 from pathlib import Path
 
-import cv2
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -41,6 +34,9 @@ from doudizhu_copilot.models import (
 )
 from doudizhu_copilot.recognition.layout import LayoutConfig
 from doudizhu_copilot.tools.calibrate import draw_debug_overlay
+from doudizhu_copilot.ui.calibration_dialog import CalibrationDialog
+
+_BROWSE_FILE_ITEM = "📁 浏览选择本地文件..."
 
 
 def format_cards(cards: Sequence[Rank]) -> str:
@@ -65,7 +61,7 @@ class ConnectionHistoryStore:
             mode = str(data.get("last_mode", "usb"))
             if mode not in ("usb", "wifi", "video"):
                 mode = "usb"
-            items = [str(x) for x in data.get("targets", []) if str(x).strip()]
+            items = [str(x) for x in data.get("targets", []) if str(x).strip() and str(x) != _BROWSE_FILE_ITEM]
             return mode, items[: self.max_items]
         except Exception:
             return "usb", []
@@ -73,7 +69,7 @@ class ConnectionHistoryStore:
     def record(self, mode: str, target: str) -> list[str]:
         _, existing = self.load()
         cleaned = target.strip()
-        if cleaned:
+        if cleaned and cleaned != _BROWSE_FILE_ITEM:
             existing = [cleaned] + [x for x in existing if x != cleaned]
             existing = existing[: self.max_items]
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,8 +90,8 @@ class PySide6OverlayWindow(QWidget):
         on_start: Callable[[str, str], bool | None] | None = None,
         on_stop: Callable[[], None] | None = None,
         on_reset: Callable[[], None] | None = None,
-        on_pick_phone_shots: Callable[[str, str, Path], list[Path]] | None = None,
-        on_run_auto_calibrate: Callable[[Path], str] | None = None,
+        on_fetch_phone_previews: Callable[[str, str, Path], list[Path]] | None = None,
+        on_run_auto_calibrate: Callable[[list[Path]], str] | None = None,
         layout_config: LayoutConfig | None = None,
         history_path: str | Path = "config/history.json",
         shots_dir: str | Path = "config/calibration_shots",
@@ -104,12 +100,14 @@ class PySide6OverlayWindow(QWidget):
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_reset = on_reset
-        self._on_pick_phone_shots = on_pick_phone_shots
+        self._on_fetch_phone_previews = on_fetch_phone_previews
         self._on_run_auto_calibrate = on_run_auto_calibrate
         self._layout_config = layout_config or LayoutConfig.default_happy_doudizhu()
         self._history_store = ConnectionHistoryStore(history_path)
         self._shots_dir = Path(shots_dir)
         self._latest_frame: Frame | None = None
+        self._history_items: list[str] = []
+        self._is_running: bool = False
 
         self.setWindowTitle("doudizhu-copilot")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
@@ -118,22 +116,25 @@ class PySide6OverlayWindow(QWidget):
 
         root = QVBoxLayout(self)
 
-        # 1. Source & Controls
+        # 1. Clean 2-row Connection & Controls
         ctrl_box = QGroupBox("连接与控制")
         ctrl_layout = QVBoxLayout(ctrl_box)
+
         row1 = QHBoxLayout()
         self.source_combo = QComboBox()
         self.source_combo.addItems(["USB 投屏 (scrcpy)", "WiFi 投屏 (ADB)", "本地录屏 (MP4)"])
         self.source_input = QComboBox()
         self.source_input.setEditable(True)
         self.source_input.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.source_input.lineEdit().setPlaceholderText("WiFi IP:端口 或 MP4 路径（可下拉选历史）")
-        self.source_input.setMinimumWidth(190)
-        self.browse_btn = QPushButton("选择文件")
-        self.browse_btn.clicked.connect(self._browse_video)
+        self.source_input.lineEdit().setPlaceholderText("WiFi IP:端口 或 MP4 路径（可下拉）")
+        self.source_input.setMinimumWidth(200)
+        self.adapt_btn = QPushButton("适配")
+        self.adapt_btn.clicked.connect(self._handle_open_calibration)
+        self.source_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self.source_input.activated.connect(self._on_source_input_activated)
         row1.addWidget(self.source_combo)
         row1.addWidget(self.source_input, 1)
-        row1.addWidget(self.browse_btn)
+        row1.addWidget(self.adapt_btn)
 
         row2 = QHBoxLayout()
         self.start_btn = QPushButton("开始分析")
@@ -150,24 +151,8 @@ class PySide6OverlayWindow(QWidget):
 
         ctrl_layout.addLayout(row1)
         ctrl_layout.addLayout(row2)
-
-        row3 = QHBoxLayout()
-        self.pull_shots_btn = QPushButton("手机选图(ADB)")
-        self.snap_btn = QPushButton("截一帧 (F9)")
-        self.adapt_btn = QPushButton("一键适配")
-        self.pull_shots_btn.clicked.connect(self._handle_pull_phone_shots)
-        self.snap_btn.clicked.connect(self._handle_snapshot)
-        self.adapt_btn.clicked.connect(self._handle_auto_calibrate)
-        row3.addWidget(self.pull_shots_btn)
-        row3.addWidget(self.snap_btn)
-        row3.addWidget(self.adapt_btn)
-        ctrl_layout.addLayout(row3)
-
-        self._snap_shortcut = QShortcut(QKeySequence("F9"), self)
-        self._snap_shortcut.activated.connect(self._handle_snapshot)
         root.addWidget(ctrl_box)
 
-        # Restore saved connection history
         self._load_history()
         self.set_running(False)
 
@@ -233,48 +218,86 @@ class PySide6OverlayWindow(QWidget):
         self.error_signal.connect(self._show_error)
         self.stopped_signal.connect(self._on_pipeline_stopped)
 
+    def _current_mode(self) -> str:
+        return ("usb", "wifi", "video")[self.source_combo.currentIndex()]
+
     def _load_history(self) -> None:
         mode, items = self._history_store.load()
+        self._history_items = items
         mode_idx = {"usb": 0, "wifi": 1, "video": 2}.get(mode, 0)
+        self.source_combo.blockSignals(True)
         self.source_combo.setCurrentIndex(mode_idx)
-        self.source_input.clear()
-        self.source_input.addItems(items)
-        if items:
-            self.source_input.setCurrentIndex(0)
-        else:
-            self.source_input.setCurrentText("")
+        self.source_combo.blockSignals(False)
+        self._refresh_source_dropdown(items[0] if items else "")
+        self._update_adapt_button_state()
 
-    def _refresh_history_items(self, items: list[str], current_text: str) -> None:
+    def _refresh_source_dropdown(self, current_text: str) -> None:
         self.source_input.blockSignals(True)
         self.source_input.clear()
-        self.source_input.addItems(items)
+        if self._current_mode() == "video":
+            self.source_input.addItem(_BROWSE_FILE_ITEM)
+        self.source_input.addItems(self._history_items)
         self.source_input.setCurrentText(current_text)
         self.source_input.blockSignals(False)
 
+    def _update_adapt_button_state(self) -> None:
+        if self._current_mode() == "video":
+            self.adapt_btn.setEnabled(False)
+            self.adapt_btn.setToolTip("本地录屏适配暂未开放（后续支持从视频抽帧适配）")
+        else:
+            self.adapt_btn.setEnabled(True)
+            self.adapt_btn.setToolTip("打开机型适配向导（支持手机最近截图预览或投屏 F9 截帧）")
+
+    def _on_mode_changed(self, _index: int) -> None:
+        cur_text = self.source_input.currentText().strip()
+        if cur_text == _BROWSE_FILE_ITEM:
+            cur_text = ""
+        self._refresh_source_dropdown(cur_text)
+        self._update_adapt_button_state()
+
+    def _on_source_input_activated(self, index: int) -> None:
+        if self.source_input.itemText(index) == _BROWSE_FILE_ITEM:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择对局录屏", "samples", "Video Files (*.mp4 *.mov *.avi)"
+            )
+            self.source_input.setCurrentText(path if path else "")
+
     def set_running(self, running: bool) -> None:
+        self._is_running = running
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.source_combo.setEnabled(not running)
         self.source_input.setEnabled(not running)
-        self.browse_btn.setEnabled(not running)
+        self._update_adapt_button_state()
 
-    def _browse_video(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选择对局录屏", "samples", "Video Files (*.mp4 *.mov *.avi)")
-        if path:
-            self.source_combo.setCurrentIndex(2)
-            self.source_input.setCurrentText(path)
+    def _handle_open_calibration(self) -> None:
+        mode = self._current_mode()
+        if mode == "video":
+            return
+        target = self.source_input.currentText().strip()
+        dlg = CalibrationDialog(
+            mode=mode,
+            target=target,
+            shots_dir=self._shots_dir,
+            get_latest_frame=lambda: self._latest_frame,
+            fetch_phone_previews=self._on_fetch_phone_previews,
+            run_auto_calibrate=self._on_run_auto_calibrate,
+            parent=self,
+        )
+        dlg.exec()
 
     def _handle_start(self) -> None:
-        idx = self.source_combo.currentIndex()
-        mode = ("usb", "wifi", "video")[idx]
+        mode = self._current_mode()
         target = self.source_input.currentText().strip()
+        if target == _BROWSE_FILE_ITEM:
+            target = ""
         if self._on_start:
             started = self._on_start(mode, target)
             if started is False:
                 self.set_running(False)
                 return
-        items = self._history_store.record(mode, target)
-        self._refresh_history_items(items, target)
+        self._history_items = self._history_store.record(mode, target)
+        self._refresh_source_dropdown(target)
         self.set_running(True)
 
     def _handle_stop(self) -> None:
@@ -287,54 +310,6 @@ class PySide6OverlayWindow(QWidget):
     def _handle_reset(self) -> None:
         if self._on_reset:
             self._on_reset()
-
-    def _count_calibration_shots(self) -> int:
-        if not self._shots_dir.exists():
-            return 0
-        return sum(1 for p in self._shots_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
-
-    def _handle_snapshot(self) -> None:
-        if self._latest_frame is None:
-            self._show_error("当前暂无投屏画面，请先点击「开始分析」后再按 F9 截帧")
-            return
-        self._shots_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        out_path = self._shots_dir / f"shot_{stamp}.png"
-        cv2.imwrite(str(out_path), self._latest_frame.image)
-        total = self._count_calibration_shots()
-        self.status_msg_label.setText(f"已保存投屏截图: {out_path.name}（共 {total} 张，随时点「一键适配」）")
-        self.status_msg_label.setStyleSheet("color: #0a7d32;")
-
-    def _handle_pull_phone_shots(self) -> None:
-        if not self._on_pick_phone_shots:
-            return
-        idx = self.source_combo.currentIndex()
-        mode = ("usb", "wifi", "video")[idx]
-        target = self.source_input.currentText().strip()
-        try:
-            pulled = self._on_pick_phone_shots(mode, target, self._shots_dir)
-        except Exception as exc:
-            self._show_error(str(exc))
-            return
-        if pulled:
-            total = self._count_calibration_shots()
-            self.status_msg_label.setText(f"已从手机导入 {len(pulled)} 张截图（目录共 {total} 张，请点「一键适配」）")
-            self.status_msg_label.setStyleSheet("color: #0a7d32;")
-
-    def _handle_auto_calibrate(self) -> None:
-        if not self._on_run_auto_calibrate:
-            return
-        if self._count_calibration_shots() == 0:
-            self._show_error("尚未收集截图：请先用「手机选图(ADB)」导入或投屏按 F9 截 3~5 帧")
-            return
-        try:
-            summary = self._on_run_auto_calibrate(self._shots_dir)
-        except Exception as exc:
-            self._show_error(f"自动适配失败: {exc}")
-            return
-        self.status_msg_label.setText("机型自动适配完成！下次「开始分析」自动生效")
-        self.status_msg_label.setStyleSheet("color: #0a7d32;")
-        QMessageBox.information(self, "机型自动适配报告", summary)
 
     def _on_pipeline_stopped(self) -> None:
         self.set_running(False)

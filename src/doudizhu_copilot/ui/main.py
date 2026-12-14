@@ -4,16 +4,7 @@ import argparse
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QApplication,
-    QDialog,
-    QDialogButtonBox,
-    QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QVBoxLayout,
-)
+from PySide6.QtWidgets import QApplication
 
 from doudizhu_copilot.capture.scrcpy import ScrcpyCapture, ScrcpyConnectionConfig
 from doudizhu_copilot.capture.video_file import VideoFileCapture
@@ -28,37 +19,6 @@ from doudizhu_copilot.tools.adb_screenshots import (
 )
 from doudizhu_copilot.tools.auto_calibrate import auto_calibrate_from_images
 from doudizhu_copilot.ui.overlay import PySide6OverlayWindow, QtObserverBridge
-
-
-def _show_phone_screenshot_picker(parent, remote_paths: list[str]) -> list[str]:
-    dlg = QDialog(parent)
-    dlg.setWindowTitle("选择手机最近截图（可多选，无需区分类型）")
-    dlg.setMinimumWidth(460)
-    layout = QVBoxLayout(dlg)
-    layout.addWidget(QLabel("勾选 3~5 张对局截图（叫地主 / 加倍 / 出牌等），程序会自动识别分类："))
-
-    list_widget = QListWidget()
-    for path in remote_paths:
-        item = QListWidgetItem(Path(path).name)
-        item.setData(Qt.ItemDataRole.UserRole, path)
-        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-        item.setCheckState(Qt.CheckState.Unchecked)
-        list_widget.addItem(item)
-    layout.addWidget(list_widget)
-
-    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    buttons.accepted.connect(dlg.accept)
-    buttons.rejected.connect(dlg.reject)
-    layout.addWidget(buttons)
-
-    if dlg.exec() != QDialog.DialogCode.Accepted:
-        return []
-    selected: list[str] = []
-    for i in range(list_widget.count()):
-        item = list_widget.item(i)
-        if item.checkState() == Qt.CheckState.Checked:
-            selected.append(str(item.data(Qt.ItemDataRole.UserRole)))
-    return selected
 
 
 def run_copilot(argv: list[str] | None = None) -> int:
@@ -87,22 +47,16 @@ def run_copilot(argv: list[str] | None = None) -> int:
         if p is not None:
             p.reset_round()
 
-    def _pick_phone_shots(mode: str, target: str, dest_dir: Path) -> list[Path]:
+    def _fetch_phone_previews(mode: str, target: str, cache_dir: Path) -> list[Path]:
         serial = target if (mode == "wifi" and target) else None
-        remote_paths = list_recent_phone_screenshots(device_serial=serial, limit=12)
+        remote_paths = list_recent_phone_screenshots(device_serial=serial, limit=8)
         if not remote_paths:
-            raise RuntimeError("手机截图目录中未找到图片，请先在游戏内截几张图")
-        chosen = _show_phone_screenshot_picker(window, remote_paths)
-        if not chosen:
             return []
-        return pull_phone_screenshots(chosen, dest_dir=dest_dir, device_serial=serial)
+        return pull_phone_screenshots(remote_paths, dest_dir=cache_dir, device_serial=serial)
 
-    def _run_auto_calibrate(shots_dir: Path) -> str:
-        images = sorted(
-            p for p in shots_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")
-        )
+    def _run_auto_calibrate(selected_images: list[Path]) -> str:
         report = auto_calibrate_from_images(
-            image_paths=images,
+            image_paths=selected_images,
             output_layout=layout_path,
             output_templates=args.templates,
         )
@@ -116,7 +70,7 @@ def run_copilot(argv: list[str] | None = None) -> int:
         cur_layout = layout_holder["layout"]
         if mode == "video":
             if not target:
-                window.error_signal.emit("请先选择一个本地 MP4 录屏文件")
+                window.error_signal.emit("请先从下拉框选择或输入本地 MP4 录屏路径")
                 return False
             capture = VideoFileCapture(target, target_size=cur_layout.reference_size, realtime=True)
         elif mode == "wifi":
@@ -149,7 +103,7 @@ def run_copilot(argv: list[str] | None = None) -> int:
         on_start=_start,
         on_stop=_stop,
         on_reset=_reset,
-        on_pick_phone_shots=_pick_phone_shots,
+        on_fetch_phone_previews=_fetch_phone_previews,
         on_run_auto_calibrate=_run_auto_calibrate,
         layout_config=layout_holder["layout"],
     )

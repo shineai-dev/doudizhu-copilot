@@ -100,22 +100,56 @@ def test_auto_calibrate_classifies_and_extracts_without_labels(tmp_path: Path):
     assert obs.ui_phase_hint == GamePhase.PLAYING
 
 
-def test_overlay_snapshot_button_saves_frame_to_shots_dir(tmp_path: Path):
+def test_overlay_adapt_button_state_and_calibration_dialog_subset_preview(tmp_path: Path):
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
-    from doudizhu_copilot.models import GameState
+    from doudizhu_copilot.ui.calibration_dialog import CalibrationDialog
     from doudizhu_copilot.ui.overlay import PySide6OverlayWindow
 
     app = QApplication.instance() or QApplication([])
     shots_dir = tmp_path / "shots"
     win = PySide6OverlayWindow(history_path=tmp_path / "hist.json", shots_dir=shots_dir)
-    frame = Frame(image=np.full((720, 1280, 3), 88, dtype=np.uint8), timestamp=1.0, source_size=(1280, 720))
-    win.apply_state_update(GameState(), None, None, frame=frame)
-    win._handle_snapshot()
 
-    saved = list(shots_dir.glob("shot_*.png"))
-    assert len(saved) == 1
-    assert "共 1 张" in win.status_msg_label.text()
+    # Main window has no standalone browse_btn; adapt_btn enabled for USB/WiFi, disabled for video
+    assert not hasattr(win, "browse_btn")
+    win.source_combo.setCurrentIndex(0)  # USB
+    assert win.adapt_btn.isEnabled() is True
+    win.source_combo.setCurrentIndex(1)  # WiFi
+    assert win.adapt_btn.isEnabled() is True
+    win.source_combo.setCurrentIndex(2)  # Local MP4
+    assert win.adapt_btn.isEnabled() is False
+    assert "浏览选择本地文件" in win.source_input.itemText(0)
     win.close()
+
+    # CalibrationDialog: take F9 snapshot, show preview thumbnail, allow subset selection
+    frame = Frame(image=np.full((720, 1280, 3), 88, dtype=np.uint8), timestamp=1.0, source_size=(1280, 720))
+    chosen_received: list[Path] = []
+
+    def _fake_cal(paths: list[Path]) -> str:
+        chosen_received.extend(paths)
+        return "ok"
+
+    # Pre-create 2 shots + snap 1 more via F9 handler
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(shots_dir / "a.png"), frame.image)
+    cv2.imwrite(str(shots_dir / "b.png"), frame.image)
+
+    dlg = CalibrationDialog(
+        mode="wifi",
+        target="10.200.1.231:39013",
+        shots_dir=shots_dir,
+        get_latest_frame=lambda: frame,
+        fetch_phone_previews=None,
+        run_auto_calibrate=_fake_cal,
+    )
+    dlg._handle_snapshot()
+    assert dlg.list_widget.count() == 3
+    assert not dlg.preview_label.pixmap().isNull()
+
+    # Uncheck first item -> only 2 items remain selected
+    dlg.list_widget.item(0).setCheckState(Qt.CheckState.Unchecked)
+    assert len(dlg.selected_paths()) == 2
+    dlg.close()
     app.processEvents()
