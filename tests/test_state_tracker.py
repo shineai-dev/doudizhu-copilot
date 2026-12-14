@@ -275,3 +275,39 @@ def test_opening_move_on_doubling_to_playing_and_multiround_game_over_recovery()
     )
     assert s_new.phase == GamePhase.BIDDING
     assert len(s_new.play_history) == 0
+
+
+def test_tracker_infers_landlord_from_20_cards_or_first_active_seat_without_badge():
+    tracker = GameStateTracker(debounce_frames=2)
+    # 20 cards in hand on PLAYING start with landlord_seat=None -> must infer Seat.SELF / LANDLORD
+    s = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=_hand_20(),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            landlord_seat=None,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    assert s.phase == GamePhase.PLAYING
+    assert s.landlord_seat == Seat.SELF
+    assert s.my_role == Role.LANDLORD
+
+    # 17 cards in hand on PLAYING start with landlord_seat=None, active_seat=RIGHT -> infer RIGHT is landlord (my_role=LANDLORD_UP)
+    tracker2 = GameStateTracker(debounce_frames=2)
+    s2 = _feed(
+        tracker2,
+        FrameObservation(
+            my_hand=_hand_17(),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            landlord_seat=None,
+            active_seat=Seat.RIGHT,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    assert s2.phase == GamePhase.PLAYING
+    assert s2.landlord_seat == Seat.RIGHT
+    assert s2.my_role == Role.LANDLORD_UP

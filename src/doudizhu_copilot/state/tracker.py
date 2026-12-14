@@ -103,9 +103,14 @@ class GameStateTracker:
         return None
 
     def _initialize_playing_state(self, obs: FrameObservation) -> GameState:
-        ll = obs.landlord_seat or self._state.landlord_seat
-        my_role = _seat_to_role(ll)
         my_hand = Counter(obs.my_hand) if obs.my_hand else Counter(self._state.my_hand)
+        ll = obs.landlord_seat or self._state.landlord_seat
+        if ll is None:
+            if sum(my_hand.values()) == 20:
+                ll = Seat.SELF
+            elif obs.active_seat is not None:
+                ll = obs.active_seat
+        my_role = _seat_to_role(ll)
         bottom = obs.bottom_cards if len(obs.bottom_cards) == 3 else self._state.bottom_cards
         hand_counts = {
             Seat.SELF: 20 if ll == Seat.SELF else 17,
@@ -201,7 +206,11 @@ class GameStateTracker:
         hint = obs.ui_phase_hint
 
         if cur.phase == GamePhase.IDLE:
-            if hint == GamePhase.BIDDING or len(obs.my_hand) == 17:
+            if hint == GamePhase.PLAYING and (
+                obs.landlord_seat is not None or len(obs.my_hand) == 20 or obs.active_seat is not None
+            ):
+                self._state = self._initialize_playing_state(obs)
+            elif hint == GamePhase.BIDDING or len(obs.my_hand) == 17:
                 my_hand = Counter(obs.my_hand)
                 self._state = GameState(
                     phase=GamePhase.BIDDING,
@@ -209,8 +218,6 @@ class GameStateTracker:
                     remaining_cards=self._compute_remaining(my_hand, ()),
                     hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
                 )
-            elif hint == GamePhase.PLAYING and obs.landlord_seat is not None:
-                self._state = self._initialize_playing_state(obs)
             return self._state
 
         if cur.phase == GamePhase.BIDDING:
@@ -231,7 +238,12 @@ class GameStateTracker:
                     },
                     bottom_cards=bottom,
                 )
-            elif hint == GamePhase.PLAYING and (obs.landlord_seat is not None or cur.landlord_seat is not None):
+            elif hint == GamePhase.PLAYING and (
+                obs.landlord_seat is not None
+                or cur.landlord_seat is not None
+                or len(obs.my_hand) == 20
+                or obs.active_seat is not None
+            ):
                 self._state = self._initialize_playing_state(obs)
             elif obs.my_hand and len(obs.my_hand) >= 17:
                 my_hand = Counter(obs.my_hand)
