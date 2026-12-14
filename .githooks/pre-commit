@@ -1,0 +1,35 @@
+#!/usr/bin/env sh
+set -e
+
+# 1. Prevent accidental personal email commits
+EMAIL="$(git config user.email || true)"
+if [ "${ALLOW_PERSONAL_EMAIL:-0}" != "1" ]; then
+    case "$EMAIL" in
+        *@users.noreply.github.com) ;;
+        *)
+            echo "[pre-commit] Blocked: git user.email is '$EMAIL' (not a GitHub noreply address)."
+            echo "Set repo email with: git config user.email '265269485+shineai-dev@users.noreply.github.com'"
+            echo "(Or bypass once with ALLOW_PERSONAL_EMAIL=1 git commit ...)"
+            exit 1
+            ;;
+    esac
+fi
+
+# 2. Locate gitleaks (PATH or Windows WinGet default directory)
+GITLEAKS_BIN=""
+if command -v gitleaks >/dev/null 2>&1; then
+    GITLEAKS_BIN="gitleaks"
+elif [ -n "${LOCALAPPDATA:-}" ]; then
+    FOUND="$(find "$LOCALAPPDATA/Microsoft/WinGet/Packages" -maxdepth 3 -name "gitleaks.exe" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$FOUND" ]; then
+        GITLEAKS_BIN="$FOUND"
+    fi
+fi
+
+if [ -z "$GITLEAKS_BIN" ]; then
+    echo "[pre-commit] Error: gitleaks not found. Install via 'winget install Gitleaks.Gitleaks'."
+    exit 1
+fi
+
+echo "[pre-commit] Running gitleaks secret scan on staged changes..."
+"$GITLEAKS_BIN" protect --staged --redact --verbose

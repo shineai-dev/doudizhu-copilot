@@ -67,6 +67,7 @@ CaptureSource ──Frame──▶ CardRecognizer ──FrameObservation──�
 - **线程安全**：`CopilotPipeline` 后台线程只能通过 Qt `Signal`（`QtObserverBridge`）更新 `PySide6OverlayWindow`，严禁在工作线程直接操作 Qt 控件。
 - **TDD 纪律**：新增功能或修 bug 必须先写能复现问题的失败测试（RED），再写最小实现通过（GREEN），最后跑完整测试套件确认零回归。
 - **提交规范**：采用 Conventional Commits（`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`），禁止将大体积权重（`weights/`）、个人录屏（`samples/*.mp4`）、本机标定文件（`config/layout.json`, `config/templates/`, `config/history.json`, `config/calibration_shots/`）提交进 Git。
+- **提交前自动安全扫描**：本仓库内置 `.githooks/pre-commit`（自动执行 `gitleaks protect --staged` + GitHub noreply 邮箱校验）与 `.github/workflows/ci.yml`。新克隆仓库后执行 `git config core.hooksPath .githooks` 即可启用本地钩子。
 
 ---
 
