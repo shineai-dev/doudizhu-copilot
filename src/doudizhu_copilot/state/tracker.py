@@ -57,7 +57,18 @@ class GameStateTracker:
         self._sig_streak: int = 0
         self._state: GameState = GameState()
         self._on_self_turn: bool = False
+        self._not_self_streak: int = 0
         self._last_self_turn_hand: Counter[Rank] | None = None
+        self._last_self_turn_table: tuple | None = None
+
+    @staticmethod
+    def _opponent_table_sig(obs: FrameObservation) -> tuple:
+        return (
+            tuple(sorted(obs.played_cards.get(Seat.RIGHT, ()), key=lambda r: r.douzero_id())),
+            bool(obs.pass_flags.get(Seat.RIGHT, False)),
+            tuple(sorted(obs.played_cards.get(Seat.LEFT, ()), key=lambda r: r.douzero_id())),
+            bool(obs.pass_flags.get(Seat.LEFT, False)),
+        )
 
     @property
     def state(self) -> GameState:
@@ -68,7 +79,9 @@ class GameStateTracker:
         self._sig_streak = 0
         self._state = GameState()
         self._on_self_turn = False
+        self._not_self_streak = 0
         self._last_self_turn_hand = None
+        self._last_self_turn_table = None
         return self._state
 
     def _compute_hand_counts(
@@ -191,7 +204,9 @@ class GameStateTracker:
             history.append(self._make_opponent_record(Seat.LEFT, obs, history))
 
         self._last_self_turn_hand = Counter(cur_hand)
+        self._last_self_turn_table = self._opponent_table_sig(obs)
         self._on_self_turn = True
+        self._not_self_streak = 0
 
         counts = self._compute_hand_counts(ll, cur_hand, history)
         phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
@@ -214,7 +229,9 @@ class GameStateTracker:
 
     def _initialize_playing_state(self, obs: FrameObservation) -> GameState:
         self._on_self_turn = False
+        self._not_self_streak = 0
         self._last_self_turn_hand = None
+        self._last_self_turn_table = None
         my_hand = Counter(obs.my_hand) if obs.my_hand else Counter(self._state.my_hand)
         if sum(my_hand.values()) >= 18:
             ll: Seat | None = Seat.SELF
@@ -243,7 +260,9 @@ class GameStateTracker:
 
     def _start_bidding_state(self, obs: FrameObservation) -> GameState:
         self._on_self_turn = False
+        self._not_self_streak = 0
         self._last_self_turn_hand = None
+        self._last_self_turn_table = None
         my_hand = Counter(obs.my_hand)
         return GameState(
             phase=GamePhase.BIDDING,
@@ -253,6 +272,17 @@ class GameStateTracker:
         )
 
     def update(self, obs: FrameObservation) -> GameState:
+        # Track leaving SELF's turn independently of full-frame debounce so
+        # bomb/rocket animations between turns cannot pin _on_self_turn=True.
+        was_on_self_turn = self._on_self_turn
+        if self._state.phase == GamePhase.PLAYING:
+            if obs.active_seat != Seat.SELF:
+                self._not_self_streak += 1
+                if self._not_self_streak >= self.debounce_frames:
+                    self._on_self_turn = False
+            else:
+                self._not_self_streak = 0
+
         sig = _obs_signature(obs)
         if sig == self._last_sig:
             self._sig_streak += 1
@@ -357,7 +387,7 @@ class GameStateTracker:
                 return self._state
 
             # Check if SELF won on their last play (hand emptied, turn clock vanished)
-            if obs.active_seat != Seat.SELF and self._on_self_turn:
+            if obs.active_seat != Seat.SELF and was_on_self_turn:
                 self._on_self_turn = False
                 if (
                     obs.active_seat is None
@@ -420,17 +450,20 @@ class GameStateTracker:
                 self._state = self._commit_self_turn_snapshot(cur, obs)
                 return self._state
 
-            # Fast double-pass case: SELF played and both opponents auto-passed so fast
-            # that active_seat stayed SELF — detect strict hand shrink and commit once!
+            # Fast-cycle fallback: even if active_seat stayed SELF across a very fast round,
+            # detect either a strict hand shrink OR a changed opponent table snapshot!
             if (
                 obs.active_seat == Seat.SELF
                 and self._on_self_turn
                 and self._last_self_turn_hand is not None
-                and obs.my_hand
-                and len(obs.my_hand) < sum(self._last_self_turn_hand.values())
             ):
-                obs_counter = Counter(obs.my_hand)
-                if not (obs_counter - self._last_self_turn_hand):
+                hand_shrank = bool(obs.my_hand) and len(obs.my_hand) < sum(self._last_self_turn_hand.values())
+                strict_subset = hand_shrank and not (Counter(obs.my_hand) - self._last_self_turn_hand)
+                table_changed = (
+                    self._last_self_turn_table is not None
+                    and self._opponent_table_sig(obs) != self._last_self_turn_table
+                )
+                if strict_subset or table_changed:
                     self._state = self._commit_self_turn_snapshot(cur, obs)
                     return self._state
 

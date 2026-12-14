@@ -391,3 +391,61 @@ def test_playing_to_doubling_resets_for_new_round_when_bidding_missed():
     assert s_play.my_role == Role.LANDLORD_UP
     assert len(s_play.play_history) == 2
     assert s_play.last_move is not None and s_play.last_move.seat == Seat.LEFT
+
+
+def test_self_pass_followed_by_opponent_bomb_animation_commits_new_turn():
+    tracker = GameStateTracker(debounce_frames=2)
+    hand6 = (Rank.TWO, Rank.A, Rank.A, Rank.A, Rank.A, Rank.EIGHT)
+
+    # Turn 1 (k60_bugB): LEFT(landlord) played [2], RIGHT passed, active_seat=SELF
+    s1 = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=hand6,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.TWO,)},
+            pass_flags={Seat.SELF: False, Seat.RIGHT: True, Seat.LEFT: False},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    assert len(s1.play_history) == 1
+    assert s1.last_move is not None and s1.last_move.cards == (Rank.TWO,)
+
+    # SELF clicks PASS; during bomb explosion every frame differs slightly (breaks full signature debounce!)
+    tracker.update(
+        FrameObservation(
+            my_hand=hand6,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (Rank.TEN,), Seat.LEFT: (Rank.TWO,)},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.RIGHT,
+            ui_phase_hint=GamePhase.PLAYING,
+        )
+    )
+    tracker.update(
+        FrameObservation(
+            my_hand=hand6,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (Rank.TEN, Rank.TEN), Seat.LEFT: ()},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.LEFT,
+            ui_phase_hint=GamePhase.PLAYING,
+        )
+    )
+
+    # Turn 2 (k60_bugA): RIGHT played [10,10,10,10], LEFT passed, active_seat=SELF, hand still 6 cards!
+    s2 = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=hand6,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (Rank.TEN, Rank.TEN, Rank.TEN, Rank.TEN), Seat.LEFT: ()},
+            pass_flags={Seat.SELF: False, Seat.RIGHT: False, Seat.LEFT: True},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    assert len(s2.play_history) == 4
+    assert s2.play_history[1].seat == Seat.SELF and s2.play_history[1].is_pass
+    assert s2.play_history[2].seat == Seat.RIGHT and s2.play_history[2].cards == (Rank.TEN,) * 4
+    assert s2.play_history[3].seat == Seat.LEFT and s2.play_history[3].is_pass
+    assert s2.last_move is not None and s2.last_move.seat == Seat.RIGHT and s2.last_move.cards == (Rank.TEN,) * 4
