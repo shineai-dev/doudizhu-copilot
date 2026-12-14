@@ -18,7 +18,7 @@ from doudizhu_copilot.tools.auto_calibrate import (
 
 
 def test_list_and_pull_phone_screenshots_via_adb(tmp_path: Path):
-    fake_connect = MagicMock(returncode=0, stdout="connected to 10.200.1.231:39013", stderr="")
+    fake_connect = MagicMock(returncode=0, stdout="connected to 192.168.1.5:5555", stderr="")
     fake_ls = MagicMock(
         returncode=0,
         stdout="/sdcard/DCIM/Screenshots/shot2.jpg\n/sdcard/DCIM/Screenshots/shot1.jpg\n",
@@ -30,12 +30,12 @@ def test_list_and_pull_phone_screenshots_via_adb(tmp_path: Path):
         patch("doudizhu_copilot.tools.adb_screenshots._resolve_adb", return_value="adb.exe"),
         patch("subprocess.run", side_effect=[fake_connect, fake_ls, fake_pull, fake_pull]),
     ):
-        listed = list_recent_phone_screenshots(device_serial="10.200.1.231:39013", limit=5)
+        listed = list_recent_phone_screenshots(device_serial="192.168.1.5:5555", limit=5)
         assert listed == [
             "/sdcard/DCIM/Screenshots/shot2.jpg",
             "/sdcard/DCIM/Screenshots/shot1.jpg",
         ]
-        pulled = pull_phone_screenshots(listed, tmp_path, device_serial="10.200.1.231:39013")
+        pulled = pull_phone_screenshots(listed, tmp_path, device_serial="192.168.1.5:5555")
         assert [p.name for p in pulled] == ["shot2.jpg", "shot1.jpg"]
 
 
@@ -138,7 +138,7 @@ def test_overlay_adapt_button_state_and_calibration_dialog_subset_preview(tmp_pa
 
     dlg = CalibrationDialog(
         mode="wifi",
-        target="10.200.1.231:39013",
+        target="192.168.1.5:5555",
         shots_dir=shots_dir,
         get_latest_frame=lambda: frame,
         fetch_phone_previews=None,
@@ -180,7 +180,7 @@ def test_calibration_dialog_auto_opens_and_closes_preview_capture(tmp_path: Path
     fake_cap = _FakePreview()
     dlg = CalibrationDialog(
         mode="wifi",
-        target="10.200.1.231:39013",
+        target="192.168.1.5:5555",
         shots_dir=tmp_path / "shots",
         get_latest_frame=lambda: None,
         create_preview_capture=lambda m, t: fake_cap,

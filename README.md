@@ -53,7 +53,7 @@
 
 ### 1. 克隆仓库并安装 Python 依赖
 ```powershell
-git clone <your-repo-url> doudizhu-copilot
+git clone https://github.com/shineai-dev/doudizhu-copilot.git
 cd doudizhu-copilot
 
 python -m venv .venv

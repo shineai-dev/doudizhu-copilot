@@ -109,7 +109,7 @@ def test_overlay_button_states_and_connection_history_persistence(tmp_path: Path
 
     # Select WiFi + enter address + Start -> Start disabled, Stop enabled, history saved
     win.source_combo.setCurrentIndex(1)
-    win.source_input.setCurrentText("10.200.1.231:39013")
+    win.source_input.setCurrentText("192.168.1.5:5555")
     win._handle_start()
     assert win.start_btn.isEnabled() is False
     assert win.stop_btn.isEnabled() is True
@@ -124,7 +124,7 @@ def test_overlay_button_states_and_connection_history_persistence(tmp_path: Path
     # New window restores last mode and history entry automatically
     win2 = PySide6OverlayWindow(history_path=hist_file)
     assert win2.source_combo.currentIndex() == 1
-    assert win2.source_input.currentText() == "10.200.1.231:39013"
+    assert win2.source_input.currentText() == "192.168.1.5:5555"
     win2.close()
     app.processEvents()
 
