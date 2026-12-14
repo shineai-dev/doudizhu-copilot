@@ -60,6 +60,9 @@ class GameStateTracker:
         self._not_self_streak: int = 0
         self._last_self_turn_hand: Counter[Rank] | None = None
         self._last_self_turn_table: tuple | None = None
+        self._rocket_committed: bool = False
+        self._rocket_seat: Seat | None = None
+        self._rocket_streak: int = 0
 
     @staticmethod
     def _opponent_table_sig(obs: FrameObservation) -> tuple:
@@ -82,6 +85,9 @@ class GameStateTracker:
         self._not_self_streak = 0
         self._last_self_turn_hand = None
         self._last_self_turn_table = None
+        self._rocket_committed = False
+        self._rocket_seat = None
+        self._rocket_streak = 0
         return self._state
 
     def _compute_hand_counts(
@@ -152,6 +158,8 @@ class GameStateTracker:
         passed = bool(obs.pass_flags.get(seat, False))
         if passed or not played:
             return PlayRecord(seat=seat, cards=())
+        if self._rocket_committed and set(played) == {Rank.BLACK_JOKER, Rank.RED_JOKER}:
+            return PlayRecord(seat=seat, cards=())
         running_last = self._compute_last_move(history)
         target = (
             running_last.cards
@@ -196,6 +204,8 @@ class GameStateTracker:
             if cur_len < prev_len:
                 diff = self._last_self_turn_hand - cur_hand
                 played_self = tuple(sorted(diff.elements(), key=lambda r: r.douzero_id()))
+                if set(played_self) == {Rank.BLACK_JOKER, Rank.RED_JOKER}:
+                    self._rocket_committed = True
                 history.append(PlayRecord(seat=Seat.SELF, cards=played_self))
             else:
                 history.append(PlayRecord(seat=Seat.SELF, cards=()))
@@ -227,11 +237,42 @@ class GameStateTracker:
             active_seat=Seat.SELF if phase == GamePhase.PLAYING else None,
         )
 
+    def _commit_opponent_rocket(self, opp: Seat, obs: FrameObservation) -> GameState:
+        """Immediately commit an opponent's Rocket + 2 auto-passes before it vanishes."""
+        cur = self._state
+        history = list(cur.play_history)
+        next1 = opp.next_counterclockwise()
+        next2 = next1.next_counterclockwise()
+        history.append(PlayRecord(seat=opp, cards=(Rank.BLACK_JOKER, Rank.RED_JOKER)))
+        history.append(PlayRecord(seat=next1, cards=()))
+        history.append(PlayRecord(seat=next2, cards=()))
+        self._rocket_committed = True
+        self._rocket_seat = None
+        self._rocket_streak = 0
+
+        counts = self._compute_hand_counts(cur.landlord_seat, cur.my_hand, history)
+        phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
+        return GameState(
+            phase=phase,
+            landlord_seat=cur.landlord_seat,
+            my_role=cur.my_role,
+            my_hand=cur.my_hand,
+            remaining_cards=self._compute_remaining(cur.my_hand, history),
+            hand_counts=counts,
+            bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
+            play_history=tuple(history),
+            last_move=None,
+            active_seat=opp if phase == GamePhase.PLAYING else None,
+        )
+
     def _initialize_playing_state(self, obs: FrameObservation) -> GameState:
         self._on_self_turn = False
         self._not_self_streak = 0
         self._last_self_turn_hand = None
         self._last_self_turn_table = None
+        self._rocket_committed = False
+        self._rocket_seat = None
+        self._rocket_streak = 0
         my_hand = Counter(obs.my_hand) if obs.my_hand else Counter(self._state.my_hand)
         if sum(my_hand.values()) >= 18:
             ll: Seat | None = Seat.SELF
@@ -263,6 +304,9 @@ class GameStateTracker:
         self._not_self_streak = 0
         self._last_self_turn_hand = None
         self._last_self_turn_table = None
+        self._rocket_committed = False
+        self._rocket_seat = None
+        self._rocket_streak = 0
         my_hand = Counter(obs.my_hand)
         return GameState(
             phase=GamePhase.BIDDING,
@@ -282,6 +326,28 @@ class GameStateTracker:
                     self._on_self_turn = False
             else:
                 self._not_self_streak = 0
+
+            # Rocket (王炸) auto-passes both other seats immediately without giving SELF a turn;
+            # detect it independently of full-frame debounce so rocket animation never hides it.
+            if not self._rocket_committed:
+                rocket_opp: Seat | None = None
+                for opp in (Seat.RIGHT, Seat.LEFT):
+                    cards_set = set(obs.played_cards.get(opp, ()))
+                    if Rank.BLACK_JOKER in cards_set and Rank.RED_JOKER in cards_set:
+                        rocket_opp = opp
+                        break
+                if rocket_opp is not None:
+                    if rocket_opp == self._rocket_seat:
+                        self._rocket_streak += 1
+                    else:
+                        self._rocket_seat = rocket_opp
+                        self._rocket_streak = 1
+                    if self._rocket_streak >= self.debounce_frames:
+                        self._state = self._commit_opponent_rocket(rocket_opp, obs)
+                        return self._state
+                else:
+                    self._rocket_seat = None
+                    self._rocket_streak = 0
 
         sig = _obs_signature(obs)
         if sig == self._last_sig:
@@ -356,7 +422,12 @@ class GameStateTracker:
             if hint == GamePhase.DOUBLING:
                 # New round entered DOUBLING even if BIDDING (e.g. '抢地主') was missed
                 self._on_self_turn = False
+                self._not_self_streak = 0
                 self._last_self_turn_hand = None
+                self._last_self_turn_table = None
+                self._rocket_committed = False
+                self._rocket_seat = None
+                self._rocket_streak = 0
                 ll = Seat.SELF if len(obs.my_hand) >= 18 else obs.landlord_seat
                 my_hand = Counter(obs.my_hand)
                 self._state = GameState(

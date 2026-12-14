@@ -449,3 +449,64 @@ def test_self_pass_followed_by_opponent_bomb_animation_commits_new_turn():
     assert s2.play_history[2].seat == Seat.RIGHT and s2.play_history[2].cards == (Rank.TEN,) * 4
     assert s2.play_history[3].seat == Seat.LEFT and s2.play_history[3].is_pass
     assert s2.last_move is not None and s2.last_move.seat == Seat.RIGHT and s2.last_move.cards == (Rank.TEN,) * 4
+
+
+def test_opponent_rocket_auto_pass_is_committed_immediately():
+    tracker = GameStateTracker(debounce_frames=2)
+    # SELF is peasant (17 cards), LEFT is landlord (20 cards)
+    hand17 = _hand_17()[2:] + (Rank.NINE, Rank.TEN)  # 17 cards without Jokers
+    _feed(
+        tracker,
+        FrameObservation(
+            my_hand=hand17,
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.LEFT,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+
+    # LEFT plays ROCKET [B, R]; rocket animation flickers my_hand slightly across 2 frames,
+    # and game auto-passes SELF & RIGHT without active_seat ever becoming SELF.
+    tracker.update(
+        FrameObservation(
+            my_hand=hand17[:-1],  # rocket nozzle temporarily occludes 1 hand card
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.BLACK_JOKER, Rank.RED_JOKER)},
+            landlord_seat=Seat.LEFT,
+            active_seat=None,
+            ui_phase_hint=GamePhase.PLAYING,
+        )
+    )
+    s_rocket = tracker.update(
+        FrameObservation(
+            my_hand=hand17,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.BLACK_JOKER, Rank.RED_JOKER)},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.LEFT,
+            ui_phase_hint=GamePhase.PLAYING,
+        )
+    )
+    assert s_rocket.remaining_cards[Rank.BLACK_JOKER] == 0
+    assert s_rocket.remaining_cards[Rank.RED_JOKER] == 0
+    assert s_rocket.hand_counts[Seat.LEFT] == 18
+    assert len(s_rocket.play_history) == 3
+    assert s_rocket.play_history[0].seat == Seat.LEFT
+    assert s_rocket.play_history[0].cards == (Rank.BLACK_JOKER, Rank.RED_JOKER)
+    assert s_rocket.play_history[1].is_pass and s_rocket.play_history[2].is_pass
+
+    # LEFT immediately leads [3, 3] and turn arrives at SELF for the first time
+    s_self = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=hand17,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.THREE, Rank.THREE)},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    assert len(s_self.play_history) == 4
+    assert s_self.play_history[3].seat == Seat.LEFT
+    assert s_self.play_history[3].cards == (Rank.THREE, Rank.THREE)
+    assert s_self.hand_counts[Seat.LEFT] == 16
+    assert s_self.last_move is not None and s_self.last_move.cards == (Rank.THREE, Rank.THREE)
