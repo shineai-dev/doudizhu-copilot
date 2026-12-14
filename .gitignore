@@ -11,3 +11,4 @@ config/templates/
 dist/
 build/
 *.egg-info/
+doudizhu-copilot-adb-*/
