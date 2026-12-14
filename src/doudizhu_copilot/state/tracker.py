@@ -323,6 +323,23 @@ class GameStateTracker:
                 self._state = self._start_bidding_state(obs)
                 return self._state
 
+            if hint == GamePhase.DOUBLING:
+                # New round entered DOUBLING even if BIDDING (e.g. '抢地主') was missed
+                self._on_self_turn = False
+                self._last_self_turn_hand = None
+                ll = Seat.SELF if len(obs.my_hand) >= 18 else obs.landlord_seat
+                my_hand = Counter(obs.my_hand)
+                self._state = GameState(
+                    phase=GamePhase.DOUBLING,
+                    landlord_seat=ll,
+                    my_role=_seat_to_role(ll),
+                    my_hand=my_hand,
+                    remaining_cards=self._compute_remaining(my_hand, ()),
+                    hand_counts=self._compute_hand_counts(ll, my_hand, ()),
+                    bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else (),
+                )
+                return self._state
+
             if hint == GamePhase.GAME_OVER:
                 self._on_self_turn = False
                 self._state = GameState(

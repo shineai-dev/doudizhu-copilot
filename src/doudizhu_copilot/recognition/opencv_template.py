@@ -226,8 +226,21 @@ class OpenCVTemplateRecognizer(CardRecognizer):
         bottom_cards = self._match_cards_in_roi(
             img, "bottom_cards", self._bottom_templates, bottom_thr, debug_boxes=debug_boxes
         )
+        has_play_btn = self._match_icon_score(img, "btn_play", "btn_play", debug_boxes) >= icon_thr
+        clock_scores = {
+            Seat.SELF: self._match_icon_score(img, "clock_self", "clock", debug_boxes, scales=(0.88, 1.0)),
+            Seat.RIGHT: self._match_icon_score(img, "clock_right", "clock", debug_boxes, scales=(0.78, 0.88, 1.0)),
+            Seat.LEFT: self._match_icon_score(img, "clock_left", "clock", debug_boxes, scales=(0.78, 0.88, 1.0)),
+        }
+        best_clock_seat, best_clock_score = max(clock_scores.items(), key=lambda kv: kv[1])
+        active_seat = best_clock_seat if best_clock_score >= icon_thr else None
+        if has_play_btn:
+            active_seat = Seat.SELF
+
         played_cards = {
-            Seat.SELF: self._match_cards_in_roi(img, "play_self", self._played_templates, played_thr, debug_boxes=debug_boxes),
+            Seat.SELF: ()
+            if active_seat == Seat.SELF
+            else self._match_cards_in_roi(img, "play_self", self._played_templates, played_thr, debug_boxes=debug_boxes),
             Seat.RIGHT: self._match_cards_in_roi(img, "play_right", self._played_templates, played_thr, debug_boxes=debug_boxes),
             Seat.LEFT: self._match_cards_in_roi(img, "play_left", self._played_templates, played_thr, debug_boxes=debug_boxes),
         }
@@ -238,19 +251,8 @@ class OpenCVTemplateRecognizer(CardRecognizer):
             Seat.LEFT: self._match_icon_score(img, "pass_left", "pass", debug_boxes) >= icon_thr,
         }
 
-        clock_scores = {
-            Seat.SELF: self._match_icon_score(img, "clock_self", "clock", debug_boxes, scales=(0.88, 1.0)),
-            Seat.RIGHT: self._match_icon_score(img, "clock_right", "clock", debug_boxes, scales=(0.78, 0.88, 1.0)),
-            Seat.LEFT: self._match_icon_score(img, "clock_left", "clock", debug_boxes, scales=(0.78, 0.88, 1.0)),
-        }
-        best_clock_seat, best_clock_score = max(clock_scores.items(), key=lambda kv: kv[1])
-        active_seat = best_clock_seat if best_clock_score >= icon_thr else None
-        # Fallback 1: when "出牌" button is visible, it is definitively SELF's turn (immune to custom clock skins)
-        has_play_btn = self._match_icon_score(img, "btn_play", "btn_play", debug_boxes) >= icon_thr
-        if has_play_btn:
-            active_seat = Seat.SELF
-        elif active_seat is None:
-            # Fallback 2: skin-invariant clock detection for RIGHT/LEFT when their play/pass area is clear
+        if active_seat is None:
+            # Fallback: skin-invariant clock detection for RIGHT/LEFT when their play/pass area is clear
             best_opp: tuple[Seat | None, float] = (None, 0.0)
             for opp, roi_key in ((Seat.RIGHT, "clock_right"), (Seat.LEFT, "clock_left")):
                 if played_cards[opp] or pass_flags[opp]:

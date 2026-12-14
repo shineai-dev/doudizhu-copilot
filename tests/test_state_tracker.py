@@ -342,3 +342,52 @@ def test_fast_double_pass_commits_self_play_even_without_leaving_self_turn():
     assert s.play_history[1].is_pass and s.play_history[2].is_pass
     assert s.last_move is None
     assert sum(s.my_hand.values()) == 14
+
+
+def test_playing_to_doubling_resets_for_new_round_when_bidding_missed():
+    tracker = GameStateTracker(debounce_frames=2)
+    # Round 1 in PLAYING
+    _feed(
+        tracker,
+        FrameObservation(
+            my_hand=_hand_20(),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            landlord_seat=Seat.SELF,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    # Round 2 enters DOUBLING directly (e.g. '抢地主' button skipped BIDDING)
+    s_dbl = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=_hand_17(),
+            bottom_cards=(Rank.TWO, Rank.THREE, Rank.THREE),
+            landlord_seat=Seat.RIGHT,
+            ui_phase_hint=GamePhase.DOUBLING,
+        ),
+    )
+    assert s_dbl.phase == GamePhase.DOUBLING
+    assert s_dbl.landlord_seat == Seat.RIGHT
+    assert len(s_dbl.play_history) == 0
+
+    # Round 2 PLAYING: RIGHT played 6662, LEFT played AAA6, now SELF's first turn
+    s_play = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=_hand_17(),
+            bottom_cards=(Rank.TWO, Rank.THREE, Rank.THREE),
+            played_cards={
+                Seat.SELF: (),
+                Seat.RIGHT: (Rank.SIX, Rank.SIX, Rank.SIX, Rank.TWO),
+                Seat.LEFT: (Rank.A, Rank.A, Rank.A, Rank.SIX),
+            },
+            landlord_seat=Seat.RIGHT,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    assert s_play.phase == GamePhase.PLAYING
+    assert s_play.my_role == Role.LANDLORD_UP
+    assert len(s_play.play_history) == 2
+    assert s_play.last_move is not None and s_play.last_move.seat == Seat.LEFT
