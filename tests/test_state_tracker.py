@@ -347,3 +347,38 @@ def test_tracker_resyncs_self_turn_when_opponent_turns_missed():
     assert s.last_move.seat == Seat.LEFT
     assert s.last_move.cards == (Rank.Q,)
     assert len(s.play_history) >= 2
+
+
+def test_tracker_recovers_stale_hand_and_corrects_wrong_landlord_seat():
+    tracker = GameStateTracker(debounce_frames=2)
+    # Simulate entering PLAYING with an incomplete hand (missing 2 Aces) and wrong fallback landlord (RIGHT)
+    partial_hand = (Rank.A, Rank.K, Rank.Q, Rank.J, Rank.TEN, Rank.NINE, Rank.EIGHT, Rank.SEVEN, Rank.SIX, Rank.FIVE)
+    s0 = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=partial_hand,
+            landlord_seat=None,
+            active_seat=Seat.RIGHT,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    assert s0.landlord_seat == Seat.RIGHT
+    assert s0.remaining_cards[Rank.A] == 3  # stale because only 1 A was seen initially
+
+    # Next stable frames show full 19-card hand with THREE Aces + SELF landlord badge
+    full_hand = (Rank.A, Rank.A, Rank.A) + _hand_17()[4:] + (Rank.EIGHT, Rank.SEVEN, Rank.SEVEN)  # 19 cards, 3 Aces
+    s1 = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=full_hand,
+            landlord_seat=Seat.SELF,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    assert s1.my_hand[Rank.A] == 3
+    assert s1.remaining_cards[Rank.A] == 1  # 4 - 3 = 1 (never 3!)
+    assert s1.landlord_seat == Seat.SELF
+    assert s1.my_role == Role.LANDLORD

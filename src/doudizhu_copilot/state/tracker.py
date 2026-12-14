@@ -104,11 +104,12 @@ class GameStateTracker:
 
     def _initialize_playing_state(self, obs: FrameObservation) -> GameState:
         my_hand = Counter(obs.my_hand) if obs.my_hand else Counter(self._state.my_hand)
-        ll = obs.landlord_seat or self._state.landlord_seat
-        if ll is None:
-            if sum(my_hand.values()) == 20:
-                ll = Seat.SELF
-            elif obs.active_seat is not None:
+        # Mathematical invariant: a peasant NEVER holds >= 18 cards
+        if sum(my_hand.values()) >= 18:
+            ll: Seat | None = Seat.SELF
+        else:
+            ll = obs.landlord_seat or self._state.landlord_seat
+            if ll is None and obs.active_seat is not None:
                 ll = obs.active_seat
         my_role = _seat_to_role(ll)
         bottom = obs.bottom_cards if len(obs.bottom_cards) == 3 else self._state.bottom_cards
@@ -298,6 +299,38 @@ class GameStateTracker:
                     active_seat=None,
                 )
                 return self._state
+
+            # Live self-correction for landlord role & recovered/settled hand cards
+            corrected_ll = cur.landlord_seat
+            if len(obs.my_hand) >= 18:
+                corrected_ll = Seat.SELF
+            elif obs.landlord_seat is not None:
+                corrected_ll = obs.landlord_seat
+
+            corrected_hand = cur.my_hand
+            corrected_counts = dict(cur.hand_counts)
+            if obs.my_hand:
+                obs_hand_counter = Counter(obs.my_hand)
+                cur_hand_len = sum(cur.my_hand.values())
+                # Always accept recovered fuller hand (>= cur_hand_len) or clean same-size correction
+                if len(obs.my_hand) >= cur_hand_len and obs_hand_counter != cur.my_hand:
+                    corrected_hand = obs_hand_counter
+                    corrected_counts[Seat.SELF] = len(obs.my_hand)
+
+            if corrected_ll != cur.landlord_seat or corrected_hand != cur.my_hand:
+                cur = GameState(
+                    phase=cur.phase,
+                    landlord_seat=corrected_ll,
+                    my_role=_seat_to_role(corrected_ll),
+                    my_hand=corrected_hand,
+                    remaining_cards=self._compute_remaining(corrected_hand, cur.play_history),
+                    hand_counts=corrected_counts,
+                    bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
+                    play_history=cur.play_history,
+                    last_move=cur.last_move,
+                    active_seat=cur.active_seat,
+                )
+                self._state = cur
 
             if (
                 obs.active_seat is not None

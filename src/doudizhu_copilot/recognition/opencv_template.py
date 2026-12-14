@@ -260,13 +260,14 @@ class OpenCVTemplateRecognizer(CardRecognizer):
                     best_opp = (opp, score)
             active_seat = best_opp[0]
 
+        landlord_thr = max(icon_thr, 0.85)
         landlord_scores = {
             Seat.SELF: self._match_icon_score(img, "landlord_self", "landlord", debug_boxes),
             Seat.RIGHT: self._match_icon_score(img, "landlord_right", "landlord", debug_boxes),
             Seat.LEFT: self._match_icon_score(img, "landlord_left", "landlord", debug_boxes),
         }
         best_ll_seat, best_ll_score = max(landlord_scores.items(), key=lambda kv: kv[1])
-        landlord_seat = best_ll_seat if best_ll_score >= icon_thr else None
+        landlord_seat = best_ll_seat if best_ll_score >= landlord_thr else None
 
         has_game_over = self._match_icon_score(img, "game_over", "game_over", debug_boxes) >= icon_thr
         has_bid = self._match_icon_score(img, "btn_bid", "btn_bid", debug_boxes) >= icon_thr
