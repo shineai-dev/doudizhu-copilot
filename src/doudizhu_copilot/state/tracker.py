@@ -60,6 +60,22 @@ class GameStateTracker:
         self._state = GameState()
         return self._state
 
+    def _compute_hand_counts(
+        self,
+        landlord_seat: Seat | None,
+        my_hand: Counter[Rank],
+        play_history: Sequence[PlayRecord],
+    ) -> dict[Seat, int]:
+        played_counts = {Seat.SELF: 0, Seat.RIGHT: 0, Seat.LEFT: 0}
+        for rec in play_history:
+            if not rec.is_pass:
+                played_counts[rec.seat] += len(rec.cards)
+        return {
+            Seat.SELF: sum(my_hand.values()),
+            Seat.RIGHT: max(0, (20 if landlord_seat == Seat.RIGHT else 17) - played_counts[Seat.RIGHT]),
+            Seat.LEFT: max(0, (20 if landlord_seat == Seat.LEFT else 17) - played_counts[Seat.LEFT]),
+        }
+
     def _compute_remaining(
         self,
         my_hand: Counter[Rank],
@@ -318,6 +334,7 @@ class GameStateTracker:
                     corrected_counts[Seat.SELF] = len(obs.my_hand)
 
             if corrected_ll != cur.landlord_seat or corrected_hand != cur.my_hand:
+                corrected_counts = self._compute_hand_counts(corrected_ll, corrected_hand, cur.play_history)
                 cur = GameState(
                     phase=cur.phase,
                     landlord_seat=corrected_ll,

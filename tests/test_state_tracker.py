@@ -382,3 +382,5 @@ def test_tracker_recovers_stale_hand_and_corrects_wrong_landlord_seat():
     assert s1.remaining_cards[Rank.A] == 1  # 4 - 3 = 1 (never 3!)
     assert s1.landlord_seat == Seat.SELF
     assert s1.my_role == Role.LANDLORD
+    assert s1.hand_counts[Seat.RIGHT] == 17
+    assert s1.hand_counts[Seat.LEFT] == 17
