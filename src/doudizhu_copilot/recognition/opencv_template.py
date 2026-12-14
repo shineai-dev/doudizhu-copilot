@@ -237,9 +237,9 @@ class OpenCVTemplateRecognizer(CardRecognizer):
             phase_hint = GamePhase.DOUBLING
         elif has_bid:
             phase_hint = GamePhase.BIDDING
-        elif has_play or landlord_seat is not None or any(played_cards.values()):
+        elif has_play or landlord_seat is not None or active_seat is not None or any(played_cards.values()):
             phase_hint = GamePhase.PLAYING
-        elif len(my_hand) >= 17:
+        elif len(my_hand) == 17:
             phase_hint = GamePhase.BIDDING
         else:
             phase_hint = GamePhase.IDLE
