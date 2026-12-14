@@ -67,3 +67,28 @@ def test_overlay_window_updates_card_counter_and_advice_headless():
     assert "16" in win.seat_status_label.text()
     win.close()
     app.processEvents()
+
+
+def test_pipeline_clears_recommendation_on_opponent_turn_and_overlay_resets_labels():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from doudizhu_copilot.ui.overlay import PySide6OverlayWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = PySide6OverlayWindow()
+    win.apply_state_update(
+        GameState(phase=GamePhase.PLAYING, active_seat=Seat.SELF),
+        MoveRecommendation(best_move=(Rank.A,), win_rate=0.8),
+        BidAdvice(score=80, action="叫地主"),
+    )
+    assert "A" in win.best_move_label.text()
+
+    # Reset to IDLE must clear stale recommendation and bid text
+    win.apply_state_update(GameState(phase=GamePhase.IDLE), None, None)
+    assert "A" not in win.best_move_label.text()
+    assert "--" in win.win_rate_label.text()
+    assert "--" in win.bid_label.text()
+    assert hasattr(win, "resync_btn")
+    win.close()
+    app.processEvents()

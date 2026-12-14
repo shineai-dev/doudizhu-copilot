@@ -116,3 +116,27 @@ def test_scrcpy_capture_window_closed_returns_none_cleanly():
         cap.stop()
 
     assert frame is None
+
+
+def test_scrcpy_adb_failed_to_connect_and_screenshot_error_handled():
+    import mss.exception
+
+    cfg = ScrcpyConnectionConfig(mode="wifi", wifi_address="192.168.1.9:5555")
+    cap = ScrcpyCapture(cfg)
+    with (
+        patch("shutil.which", side_effect=lambda name: f"C:/tools/{name}.exe"),
+        patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="failed to connect to 192.168.1.9:5555", stderr="")),
+    ):
+        with pytest.raises(CaptureError, match="Failed to connect"):
+            cap.start()
+
+    cap2 = ScrcpyCapture(ScrcpyConnectionConfig(mode="usb", attach_existing=True))
+    mock_sct = MagicMock()
+    mock_sct.grab.side_effect = mss.exception.ScreenShotError("window gone")
+    with (
+        patch("mss.mss", return_value=mock_sct),
+        patch.object(ScrcpyCapture, "_find_window_rect", return_value=(0, 0, 800, 600)),
+    ):
+        cap2.start()
+        assert cap2.get_frame() is None
+        cap2.stop()

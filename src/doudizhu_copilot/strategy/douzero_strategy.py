@@ -53,7 +53,8 @@ class DouZeroStrategy(StrategyEngine):
             raise StrategyError(
                 f"DouZero weights file not found: {ckpt_path}. "
                 "Download official DouZero WP weights (`landlord.ckpt`, `landlord_down.ckpt`, "
-                "`landlord_up.ckpt`) into this directory or call `download_pretrained_weights()`."
+                "`landlord_up.ckpt`) from https://github.com/kwai/DouZero#pretrained-models "
+                f"into `{self.weights_dir}`."
             )
 
         model: torch.nn.Module = LandlordLstmModel() if role == Role.LANDLORD else FarmerLstmModel()
@@ -69,13 +70,13 @@ class DouZeroStrategy(StrategyEngine):
 
     @staticmethod
     def _raw_to_win_rate(raw_value: float) -> float:
-        # DouZero WP outputs expected value in roughly [-1, 1] (or sigmoid-friendly logits)
-        if -1.0 <= raw_value <= 1.0:
-            return (raw_value + 1.0) / 2.0
-        return 1.0 / (1.0 + math.exp(-raw_value))
+        # DouZero WP predicts expected win-rate value in [-1, 1]; clamp smoothly for MSE overshoot
+        return max(0.0, min(1.0, (raw_value + 1.0) / 2.0))
 
     def recommend(self, state: GameState) -> MoveRecommendation:
-        role = state.my_role or Role.LANDLORD
+        if state.my_role is None:
+            raise StrategyError("Cannot recommend move: GameState.my_role is None (landlord role unknown).")
+        role = state.my_role
         target = (
             state.last_move.cards
             if (state.last_move is not None and state.last_move.seat != Seat.SELF and not state.last_move.is_pass)

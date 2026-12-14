@@ -13,6 +13,7 @@ from doudizhu_copilot.models import (
     Role,
     Seat,
 )
+from doudizhu_copilot.rules import can_beat
 
 
 def _seat_to_role(landlord_seat: Seat | None) -> Role | None:
@@ -112,7 +113,7 @@ class GameStateTracker:
             Seat.LEFT: 20 if ll == Seat.LEFT else 17,
         }
         rem = self._compute_remaining(my_hand, ())
-        return GameState(
+        base_state = GameState(
             phase=GamePhase.PLAYING,
             landlord_seat=ll,
             my_role=my_role,
@@ -122,8 +123,13 @@ class GameStateTracker:
             bottom_cards=bottom,
             play_history=(),
             last_move=None,
-            active_seat=obs.active_seat or ll,
+            active_seat=ll or obs.active_seat,
         )
+        # If Landlord already acted before PLAYING frames stabilized, commit the opening turn(s)
+        if ll is not None and obs.active_seat is not None and obs.active_seat != ll:
+            self._state = base_state
+            return self._commit_turn_transition(ll, obs.active_seat, obs)
+        return base_state
 
     def _commit_turn_transition(
         self,
@@ -141,24 +147,26 @@ class GameStateTracker:
         while cursor != next_seat and steps < 3:
             played = tuple(sorted(obs.played_cards.get(cursor, ()), key=lambda r: r.douzero_id()))
             passed = bool(obs.pass_flags.get(cursor, False))
-            if passed or not played:
+            running_last = self._compute_last_move(history)
+            target_cards = (
+                running_last.cards
+                if (running_last is not None and running_last.seat != cursor and not running_last.is_pass)
+                else None
+            )
+            valid_play = bool(played) and not passed and can_beat(played, target_cards)
+            if not valid_play:
                 record = PlayRecord(seat=cursor, cards=())
             else:
                 record = PlayRecord(seat=cursor, cards=played)
                 counts[cursor] = max(0, counts.get(cursor, 0) - len(played))
                 if cursor == Seat.SELF:
-                    if obs.my_hand:
+                    my_hand.subtract(played)
+                    my_hand = Counter({r: c for r, c in my_hand.items() if c > 0})
+                    if obs.my_hand and len(obs.my_hand) == counts[Seat.SELF]:
                         my_hand = Counter(obs.my_hand)
-                    else:
-                        my_hand.subtract(played)
-                        my_hand = Counter({r: c for r, c in my_hand.items() if c > 0})
             history.append(record)
             cursor = cursor.next_counterclockwise()
             steps += 1
-
-        if obs.my_hand and prev_seat == Seat.SELF:
-            my_hand = Counter(obs.my_hand)
-            counts[Seat.SELF] = sum(my_hand.values())
 
         bottom = obs.bottom_cards if len(obs.bottom_cards) == 3 else self._state.bottom_cards
         phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
@@ -254,6 +262,16 @@ class GameStateTracker:
             return self._state
 
         if cur.phase == GamePhase.PLAYING:
+            if hint == GamePhase.BIDDING:
+                my_hand = Counter(obs.my_hand)
+                self._state = GameState(
+                    phase=GamePhase.BIDDING,
+                    my_hand=my_hand,
+                    remaining_cards=self._compute_remaining(my_hand, ()),
+                    hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
+                )
+                return self._state
+
             if hint == GamePhase.GAME_OVER:
                 self._state = GameState(
                     phase=GamePhase.GAME_OVER,
@@ -275,6 +293,13 @@ class GameStateTracker:
                 and obs.active_seat != cur.active_seat
             ):
                 self._state = self._commit_turn_transition(cur.active_seat, obs.active_seat, obs)
+            elif obs.active_seat is None and cur.active_seat is not None:
+                # Winning play: turn clock vanishes when active player empties their hand
+                final_played = tuple(sorted(obs.played_cards.get(cur.active_seat, ()), key=lambda r: r.douzero_id()))
+                if final_played and len(final_played) == cur.hand_counts.get(cur.active_seat, -1):
+                    self._state = self._commit_turn_transition(
+                        cur.active_seat, cur.active_seat.next_counterclockwise(), obs
+                    )
             elif obs.active_seat is not None and cur.active_seat is None:
                 self._state = GameState(
                     phase=cur.phase,
@@ -287,6 +312,17 @@ class GameStateTracker:
                     play_history=cur.play_history,
                     last_move=cur.last_move,
                     active_seat=obs.active_seat,
+                )
+            return self._state
+
+        if cur.phase == GamePhase.GAME_OVER:
+            if hint == GamePhase.BIDDING or len(obs.my_hand) == 17:
+                my_hand = Counter(obs.my_hand)
+                self._state = GameState(
+                    phase=GamePhase.BIDDING,
+                    my_hand=my_hand,
+                    remaining_cards=self._compute_remaining(my_hand, ()),
+                    hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
                 )
             return self._state
 

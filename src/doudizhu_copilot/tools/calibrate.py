@@ -66,13 +66,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--name", type=str, help="Template filename stem (e.g. A_red, 4_black, clock, pass)")
     args = parser.parse_args(argv)
 
+    layout_path = Path(args.layout)
+    layout = LayoutConfig.load(layout_path) if layout_path.exists() else LayoutConfig.default_happy_doudizhu()
+
     if args.video:
-        cap = VideoFileCapture(args.video)
+        cap = VideoFileCapture(args.video, target_size=layout.reference_size)
         cap.start()
         frame = cap.frame_at(args.time)
         cap.stop()
     elif args.scrcpy:
-        cap = ScrcpyCapture(ScrcpyConnectionConfig(attach_existing=True))
+        cap = ScrcpyCapture(ScrcpyConnectionConfig(attach_existing=True, target_size=layout.reference_size))
         cap.start()
         frame = cap.get_frame()
         cap.stop()
@@ -84,8 +87,6 @@ def main(argv: list[str] | None = None) -> int:
         print("Failed to capture frame.")
         return 1
 
-    layout_path = Path(args.layout)
-    layout = LayoutConfig.load(layout_path) if layout_path.exists() else LayoutConfig.default_happy_doudizhu()
     h, w = frame.image.shape[:2]
 
     if args.mode == "rois":

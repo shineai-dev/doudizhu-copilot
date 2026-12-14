@@ -29,11 +29,14 @@ _RANK_TO_COL: dict[int, int] = {
     17: 12,
 }
 
-DOUZERO_WP_URLS: dict[str, str] = {
-    "landlord.ckpt": "https://raw.githubusercontent.com/kwai/DouZero/master/baselines/douzero_WP/landlord.ckpt",
-    "landlord_down.ckpt": "https://raw.githubusercontent.com/kwai/DouZero/master/baselines/douzero_WP/landlord_down.ckpt",
-    "landlord_up.ckpt": "https://raw.githubusercontent.com/kwai/DouZero/master/baselines/douzero_WP/landlord_up.ckpt",
-}
+# Official kwai/DouZero checkpoints are hosted externally (Google Drive / Baidu Netdisk)
+# rather than in Git; pass custom mirror URLs to `download_pretrained_weights(weights_dir, urls=...)`
+# or place `landlord.ckpt`, `landlord_down.ckpt`, `landlord_up.ckpt` in `weights/douzero/`.
+DOUZERO_REQUIRED_FILES: tuple[str, ...] = (
+    "landlord.ckpt",
+    "landlord_down.ckpt",
+    "landlord_up.ckpt",
+)
 
 
 class LandlordLstmModel(nn.Module):
@@ -157,21 +160,28 @@ def encode_state_batch(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Encode (z_batch, x_batch) for all legal candidate actions."""
     n = len(legal_actions)
-    role = state.my_role or Role.LANDLORD
+    if state.my_role is None:
+        raise ValueError("GameState.my_role must be set before encoding DouZero features.")
+    role = state.my_role
     my_hand_vec = cards_to_54(state.my_hand)
     other_hand_vec = cards_to_54(state.remaining_cards)
-    last_move_vec = cards_to_54(state.last_move.cards if state.last_move else ())
+    is_free_lead = (
+        state.last_move is None
+        or state.last_move.seat == Seat.SELF
+        or state.last_move.is_pass
+    )
+    last_move_vec = cards_to_54(() if is_free_lead else state.last_move.cards)
     bomb_vec = _one_hot_bombs(_count_bombs(state.play_history))
     z_single = _encode_action_history_z(state.play_history)
 
     if role == Role.LANDLORD:
-        # Down = RIGHT, Up = LEFT
-        down_played = cards_to_54(_played_by_seat(state.play_history, Seat.RIGHT))
+        # Matches kwai/DouZero landlord feature order: up (LEFT) then down (RIGHT)
         up_played = cards_to_54(_played_by_seat(state.play_history, Seat.LEFT))
-        down_cnt = _one_hot_count(state.hand_counts.get(Seat.RIGHT, 17), 17)
+        down_played = cards_to_54(_played_by_seat(state.play_history, Seat.RIGHT))
         up_cnt = _one_hot_count(state.hand_counts.get(Seat.LEFT, 17), 17)
+        down_cnt = _one_hot_count(state.hand_counts.get(Seat.RIGHT, 17), 17)
         base_x = np.concatenate(
-            [my_hand_vec, other_hand_vec, last_move_vec, down_played, up_played, down_cnt, up_cnt, bomb_vec]
+            [my_hand_vec, other_hand_vec, last_move_vec, up_played, down_played, up_cnt, down_cnt, bomb_vec]
         )  # 54*5 + 17 + 17 + 15 = 319 -> +54 action = 373
     else:
         ll_seat = state.landlord_seat or (Seat.LEFT if role == Role.LANDLORD_DOWN else Seat.RIGHT)
@@ -192,14 +202,28 @@ def encode_state_batch(
     return z_batch, x_batch
 
 
-def download_pretrained_weights(weights_dir: str | Path) -> list[Path]:
-    """Download official DouZero WP pretrained checkpoints into weights_dir."""
+def download_pretrained_weights(
+    weights_dir: str | Path,
+    urls: dict[str, str] | None = None,
+) -> list[Path]:
+    """Download DouZero checkpoints from user-provided mirror URLs with atomic writes."""
+    if not urls:
+        raise RuntimeError(
+            "Official kwai/DouZero checkpoints are hosted on Google Drive / Baidu Netdisk (not GitHub raw). "
+            "Download `landlord.ckpt`, `landlord_down.ckpt`, and `landlord_up.ckpt` from "
+            "https://github.com/kwai/DouZero#pretrained-models into `weights/douzero/`, "
+            "or pass `urls={filename: direct_url}` to download_pretrained_weights()."
+        )
     target_dir = Path(weights_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
-    for filename, url in DOUZERO_WP_URLS.items():
+    for filename in DOUZERO_REQUIRED_FILES:
+        if filename not in urls:
+            raise ValueError(f"Missing mirror URL for {filename}")
         dest = target_dir / filename
         if not dest.exists():
-            urllib.request.urlretrieve(url, dest)
+            tmp_dest = target_dir / f".{filename}.tmp"
+            urllib.request.urlretrieve(urls[filename], tmp_dest)
+            tmp_dest.replace(dest)
         saved.append(dest)
     return saved

@@ -215,3 +215,63 @@ def test_manual_reset_and_resync_hand():
     assert s_reset.phase == GamePhase.IDLE
     assert s_reset.remaining_cards == Counter(FULL_DECK)
     assert len(s_reset.play_history) == 0
+
+
+def test_opening_move_on_doubling_to_playing_and_multiround_game_over_recovery():
+    tracker = GameStateTracker(debounce_frames=2)
+    bottom = (Rank.EIGHT, Rank.SEVEN, Rank.SEVEN)
+    # Enter DOUBLING with LEFT as landlord
+    _feed(
+        tracker,
+        FrameObservation(
+            my_hand=_hand_17(),
+            bottom_cards=bottom,
+            landlord_seat=Seat.LEFT,
+            ui_phase_hint=GamePhase.DOUBLING,
+        ),
+        times=2,
+    )
+    # Enter PLAYING where LEFT already played [3] and clock is already on SELF
+    s = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=_hand_17(),
+            bottom_cards=bottom,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.THREE,)},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    assert s.phase == GamePhase.PLAYING
+    assert len(s.play_history) == 1
+    assert s.play_history[0].seat == Seat.LEFT
+    assert s.play_history[0].cards == (Rank.THREE,)
+    assert s.hand_counts[Seat.LEFT] == 19
+
+    # Final winning play when clock disappears (active_seat=None) triggers GAME_OVER
+    tracker.resync_hand([Rank.TWO])
+    s_over = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=(),
+            bottom_cards=bottom,
+            played_cards={Seat.SELF: (Rank.TWO,), Seat.RIGHT: (), Seat.LEFT: (Rank.THREE,)},
+            landlord_seat=Seat.LEFT,
+            active_seat=None,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    assert s_over.phase == GamePhase.GAME_OVER
+    assert s_over.hand_counts[Seat.SELF] == 0
+
+    # New round starts cleanly from GAME_OVER -> BIDDING
+    s_new = _feed(
+        tracker,
+        FrameObservation(my_hand=_hand_17(), ui_phase_hint=GamePhase.BIDDING),
+        times=2,
+    )
+    assert s_new.phase == GamePhase.BIDDING
+    assert len(s_new.play_history) == 0

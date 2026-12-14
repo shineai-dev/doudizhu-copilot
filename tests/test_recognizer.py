@@ -128,3 +128,34 @@ def test_recognizer_detects_clock_pass_landlord_and_phase(tmp_path: Path):
     assert obs.pass_flags[Seat.RIGHT] is False
     assert obs.landlord_seat == Seat.SELF
     assert obs.ui_phase_hint == GamePhase.PLAYING
+
+
+def test_recognizer_multirow_sort_tolerates_1px_jitter_and_game_over(tmp_path: Path):
+    templates_dir = tmp_path / "templates"
+    for sub in ("hand", "played", "bottom", "icons"):
+        (templates_dir / sub).mkdir(parents=True)
+
+    played_9 = _make_glyph("9", (18, 22), (20, 20, 20))
+    played_8 = _make_glyph("8", (18, 22), (20, 20, 200))
+    go_icon = _make_glyph("END", (50, 24), (255, 255, 0))
+    cv2.imwrite(str(templates_dir / "played" / "9_black.png"), played_9)
+    cv2.imwrite(str(templates_dir / "played" / "8_red.png"), played_8)
+    cv2.imwrite(str(templates_dir / "icons" / "game_over.png"), go_icon)
+
+    layout = LayoutConfig.default_happy_doudizhu()
+    layout.rois["game_over"] = ROIRect(0.40, 0.20, 0.20, 0.12)
+    canvas = np.full((720, 1280, 3), 90, dtype=np.uint8)
+
+    # Place 9 at y_rel=21 (bucket 0) and 8 at y_rel=23 (bucket 1 if naive y // 22!), right of 9
+    px, py, _, _ = layout.rois["play_left"].to_pixels(1280, 720)
+    canvas[py + 21 : py + 43, px + 40 : px + 58] = played_9
+    canvas[py + 23 : py + 45, px + 10 : px + 28] = played_8  # 8 is LEFT of 9, 2px lower
+
+    gx, gy, _, _ = layout.rois["game_over"].to_pixels(1280, 720)
+    canvas[gy + 5 : gy + 29, gx + 5 : gx + 55] = go_icon
+
+    recognizer = OpenCVTemplateRecognizer(layout=layout, templates_dir=templates_dir)
+    obs = recognizer.recognize(Frame(image=canvas, timestamp=3.0, source_size=(1280, 720)))
+
+    assert list(obs.played_cards[Seat.LEFT]) == [Rank.EIGHT, Rank.NINE]
+    assert obs.ui_phase_hint == GamePhase.GAME_OVER

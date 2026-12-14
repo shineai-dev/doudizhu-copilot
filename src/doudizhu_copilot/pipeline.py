@@ -37,6 +37,7 @@ class CopilotPipeline:
         self.strategy = strategy
         self.observer = observer
 
+        self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -46,17 +47,21 @@ class CopilotPipeline:
         self._cached_rec: MoveRecommendation | None = None
 
     def reset_round(self) -> None:
-        self._last_bid_key = None
-        self._last_rec_key = None
-        self._cached_bid = None
-        self._cached_rec = None
-        state = self.tracker.reset()
+        with self._lock:
+            self._last_bid_key = None
+            self._last_rec_key = None
+            self._cached_bid = None
+            self._cached_rec = None
+            state = self.tracker.reset()
         self.observer.on_state_update(state, None, None)
 
     def resync_hand(self, hand: Sequence[Rank]) -> None:
-        self._last_rec_key = None
-        state = self.tracker.resync_hand(hand)
-        self.observer.on_state_update(state, self._cached_rec, self._cached_bid)
+        with self._lock:
+            self._last_rec_key = None
+            state = self.tracker.resync_hand(hand)
+            rec = self._cached_rec if state.active_seat == Seat.SELF else None
+            bid = self._cached_bid
+        self.observer.on_state_update(state, rec, bid)
 
     def pause(self) -> None:
         self._pause_event.set()
@@ -70,34 +75,39 @@ class CopilotPipeline:
             return False
 
         obs = self.recognizer.recognize(frame)
-        state = self.tracker.update(obs)
+        with self._lock:
+            state = self.tracker.update(obs)
 
-        if state.phase == GamePhase.BIDDING and state.my_hand:
-            bid_key = tuple(sorted(state.my_hand.elements(), key=lambda r: r.douzero_id()))
-            if bid_key != self._last_bid_key:
-                try:
-                    self._cached_bid = self.strategy.evaluate_bid(bid_key)
-                    self._last_bid_key = bid_key
-                except Exception as exc:
-                    self.observer.on_error(f"Bidding evaluation failed: {exc}")
+            if state.phase == GamePhase.BIDDING and state.my_hand:
+                bid_key = tuple(sorted(state.my_hand.elements(), key=lambda r: r.douzero_id()))
+                if bid_key != self._last_bid_key:
+                    try:
+                        self._cached_bid = self.strategy.evaluate_bid(bid_key)
+                        self._last_bid_key = bid_key
+                    except Exception as exc:
+                        self.observer.on_error(f"Bidding evaluation failed: {exc}")
 
-        if state.phase == GamePhase.PLAYING and state.active_seat == Seat.SELF:
-            hand_key = tuple(sorted(state.my_hand.elements(), key=lambda r: r.douzero_id()))
-            rec_key = (len(state.play_history), hand_key, state.last_move)
-            if rec_key != self._last_rec_key:
-                try:
-                    self._cached_rec = self.strategy.recommend(state)
-                    self._last_rec_key = rec_key
-                except Exception as exc:
-                    self.observer.on_error(f"Strategy recommendation failed: {exc}")
-        elif state.phase in (GamePhase.IDLE, GamePhase.GAME_OVER):
-            self._cached_rec = None
-            self._last_rec_key = None
+            if state.phase == GamePhase.PLAYING and state.active_seat == Seat.SELF:
+                hand_key = tuple(sorted(state.my_hand.elements(), key=lambda r: r.douzero_id()))
+                rec_key = (len(state.play_history), hand_key, state.last_move)
+                if rec_key != self._last_rec_key:
+                    try:
+                        self._cached_rec = self.strategy.recommend(state)
+                        self._last_rec_key = rec_key
+                    except Exception as exc:
+                        self.observer.on_error(f"Strategy recommendation failed: {exc}")
+                rec_to_emit = self._cached_rec
+            else:
+                if state.phase in (GamePhase.IDLE, GamePhase.GAME_OVER):
+                    self._cached_rec = None
+                    self._last_rec_key = None
+                rec_to_emit = None
+            bid_to_emit = self._cached_bid
 
         self.observer.on_state_update(
             state,
-            self._cached_rec,
-            self._cached_bid,
+            rec_to_emit,
+            bid_to_emit,
             frame=frame,
             observation=obs,
         )
@@ -129,6 +139,8 @@ class CopilotPipeline:
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
-        self.capture.stop()
+            self._thread.join(timeout=5.0)
+            if not self._thread.is_alive():
+                self._thread = None
+        else:
+            self.capture.stop()

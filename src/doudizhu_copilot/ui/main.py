@@ -40,17 +40,27 @@ def run_copilot(argv: list[str] | None = None) -> int:
         if p is not None:
             p.reset_round()
 
+    def _resync(ranks) -> None:
+        p = pipeline_holder["pipeline"]
+        if p is not None:
+            p.resync_hand(ranks)
+
     def _start(mode: str, target: str) -> None:
         _stop()
         if mode == "video":
             if not target:
                 window.error_signal.emit("请先选择一个本地 MP4 录屏文件")
                 return
-            capture = VideoFileCapture(target, realtime=True)
+            capture = VideoFileCapture(target, target_size=layout.reference_size, realtime=True)
         elif mode == "wifi":
-            capture = ScrcpyCapture(ScrcpyConnectionConfig(mode="wifi", wifi_address=target))
+            if not target:
+                window.error_signal.emit("请先输入手机 WiFi IP 地址（例如 192.168.1.5:5555）")
+                return
+            capture = ScrcpyCapture(
+                ScrcpyConnectionConfig(mode="wifi", wifi_address=target, target_size=layout.reference_size)
+            )
         else:
-            capture = ScrcpyCapture(ScrcpyConnectionConfig(mode="usb"))
+            capture = ScrcpyCapture(ScrcpyConnectionConfig(mode="usb", target_size=layout.reference_size))
 
         recognizer = OpenCVTemplateRecognizer(layout=layout, templates_dir=args.templates)
         tracker = GameStateTracker(debounce_frames=3)
@@ -67,7 +77,13 @@ def run_copilot(argv: list[str] | None = None) -> int:
         window.status_msg_label.setStyleSheet("color: #0a7d32;")
         pipeline.start_background()
 
-    window = PySide6OverlayWindow(on_start=_start, on_stop=_stop, on_reset=_reset, layout_config=layout)
+    window = PySide6OverlayWindow(
+        on_start=_start,
+        on_stop=_stop,
+        on_reset=_reset,
+        on_resync=_resync,
+        layout_config=layout,
+    )
     bridge = QtObserverBridge(window)
     window.show()
     exit_code = app.exec()

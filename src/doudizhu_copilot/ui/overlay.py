@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -54,12 +55,14 @@ class PySide6OverlayWindow(QWidget):
         on_start: Callable[[str, str], None] | None = None,
         on_stop: Callable[[], None] | None = None,
         on_reset: Callable[[], None] | None = None,
+        on_resync: Callable[[list[Rank]], None] | None = None,
         layout_config: LayoutConfig | None = None,
     ) -> None:
         super().__init__()
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_reset = on_reset
+        self._on_resync = on_resync
         self._layout_config = layout_config or LayoutConfig.default_happy_doudizhu()
 
         self.setWindowTitle("doudizhu-copilot")
@@ -86,13 +89,16 @@ class PySide6OverlayWindow(QWidget):
         self.start_btn = QPushButton("开始分析")
         self.stop_btn = QPushButton("停止")
         self.reset_btn = QPushButton("新局重置")
+        self.resync_btn = QPushButton("重同步手牌")
         self.debug_checkbox = QCheckBox("调试视图")
         self.start_btn.clicked.connect(self._handle_start)
         self.stop_btn.clicked.connect(self._handle_stop)
         self.reset_btn.clicked.connect(self._handle_reset)
+        self.resync_btn.clicked.connect(self._handle_resync)
         row2.addWidget(self.start_btn)
         row2.addWidget(self.stop_btn)
         row2.addWidget(self.reset_btn)
+        row2.addWidget(self.resync_btn)
         row2.addWidget(self.debug_checkbox)
 
         ctrl_layout.addLayout(row1)
@@ -170,6 +176,23 @@ class PySide6OverlayWindow(QWidget):
         if self._on_reset:
             self._on_reset()
 
+    def _handle_resync(self) -> None:
+        if not self._on_resync:
+            return
+        text, ok = QInputDialog.getText(
+            self,
+            "重同步手牌",
+            "输入当前手牌（空格分隔，如: R B 2 A K Q J 10 9 8 7 6 5 4 3）:",
+        )
+        if not ok or not text.strip():
+            return
+        try:
+            ranks = [Rank.from_str(tok) for tok in text.strip().split()]
+        except ValueError as exc:
+            self._show_error(str(exc))
+            return
+        self._on_resync(ranks)
+
     def _show_error(self, message: str) -> None:
         self.status_msg_label.setText(f"错误: {message}")
         self.status_msg_label.setStyleSheet("color: #c62828;")
@@ -200,6 +223,8 @@ class PySide6OverlayWindow(QWidget):
 
         if bid_advice is not None:
             self.bid_label.setText(f"叫地主参考: {bid_advice.action}（评分 {bid_advice.score}/100，{bid_advice.reason}）")
+        else:
+            self.bid_label.setText("叫地主参考: --")
 
         if recommendation is not None:
             pct = int(round(recommendation.win_rate * 100))
@@ -211,7 +236,13 @@ class PySide6OverlayWindow(QWidget):
             ]
             self.alternatives_label.setText("备选: " + (" | ".join(alts) if alts else "--"))
         elif state.phase == GamePhase.PLAYING:
+            self.win_rate_label.setText("预估胜率: --")
             self.best_move_label.setText("▶ 等待轮到己方出牌...")
+            self.alternatives_label.setText("备选: --")
+        else:
+            self.win_rate_label.setText("预估胜率: --")
+            self.best_move_label.setText("▶ 推荐: 等待对局开始...")
+            self.alternatives_label.setText("备选: --")
 
         if self.debug_checkbox.isChecked() and frame is not None:
             boxes = observation.debug_boxes if observation else ()

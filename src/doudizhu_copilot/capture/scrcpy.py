@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
 import shutil
 import subprocess
+import sys
 import time
 from typing import Literal
 
 import cv2
 import mss
+import mss.exception
 import numpy as np
 
 from doudizhu_copilot.interfaces import CaptureSource
@@ -69,7 +72,16 @@ class ScrcpyCapture(CaptureSource):
         screen_left, screen_top = win32gui.ClientToScreen(hwnd, (0, 0))
         return (screen_left, screen_top, w, h)
 
+    @staticmethod
+    def _enable_dpi_awareness() -> None:
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                pass
+
     def start(self) -> None:
+        self._enable_dpi_awareness()
         if not self.config.attach_existing:
             scrcpy_bin = self._resolve_binary("scrcpy", self.config.scrcpy_path)
             cmd = [scrcpy_bin, "--window-title", self.config.window_title, "--no-audio"]
@@ -87,16 +99,24 @@ class ScrcpyCapture(CaptureSource):
                     text=True,
                     timeout=10,
                 )
-                if res.returncode != 0 or "unable to connect" in (res.stdout + res.stderr).lower():
+                combined = (res.stdout + " " + res.stderr).lower()
+                if res.returncode != 0 or any(
+                    err in combined for err in ("unable to connect", "failed to connect", "cannot connect")
+                ):
                     raise CaptureError(f"Failed to connect via ADB WiFi to {addr}: {res.stdout or res.stderr}")
                 cmd.extend(["-s", addr])
 
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
             deadline = time.monotonic() + self.config.startup_timeout_sec
             while time.monotonic() < deadline:
                 if self._proc.poll() is not None:
-                    raise CaptureError(f"scrcpy exited unexpectedly with code {self._proc.returncode}.")
+                    err_msg = ""
+                    if self._proc.stderr is not None:
+                        err_msg = self._proc.stderr.read().decode("utf-8", errors="ignore").strip()[-300:]
+                    raise CaptureError(
+                        f"scrcpy exited unexpectedly with code {self._proc.returncode}. {err_msg}".strip()
+                    )
                 if self._find_window_rect(self.config.window_title) is not None:
                     break
                 time.sleep(0.15)
@@ -126,9 +146,12 @@ class ScrcpyCapture(CaptureSource):
             return None
 
         left, top, width, height = rect
-        raw = np.asarray(
-            self._sct.grab({"left": left, "top": top, "width": width, "height": height})
-        )
+        try:
+            raw = np.asarray(
+                self._sct.grab({"left": left, "top": top, "width": width, "height": height})
+            )
+        except mss.exception.ScreenShotError:
+            return None
         bgr = raw[:, :, :3].copy()
         tw, th = self.config.target_size
         if (width, height) != (tw, th):

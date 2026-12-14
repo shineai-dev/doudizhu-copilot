@@ -111,3 +111,17 @@ def test_generate_legal_moves_following_target():
     assert (Rank.TWO, Rank.TWO, Rank.TWO, Rank.TWO) in moves
     assert (Rank.BLACK_JOKER, Rank.RED_JOKER) in moves
     assert (Rank.THREE,) not in moves
+
+
+def test_four_triple_airplane_can_beat_three_triple_with_singles():
+    from doudizhu_copilot.rules import can_beat, classify_move, generate_legal_moves
+    from collections import Counter
+
+    four_triples = [Rank.THREE] * 3 + [Rank.FOUR] * 3 + [Rank.FIVE] * 3 + [Rank.SIX] * 3
+    target = [Rank.THREE] * 3 + [Rank.FOUR] * 3 + [Rank.FIVE] * 3 + [Rank.SEVEN, Rank.EIGHT, Rank.NINE]
+    assert can_beat(four_triples, target)
+    assert tuple(sorted(four_triples, key=lambda r: r.douzero_id())) in set(
+        generate_legal_moves(Counter(four_triples), target=target)
+    )
+    # Chain-rank kicker (4444 inside 333444+5) should be rejected to match generator
+    assert classify_move([Rank.THREE] * 3 + [Rank.FOUR] * 4 + [Rank.FIVE]) is None

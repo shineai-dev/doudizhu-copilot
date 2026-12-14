@@ -127,11 +127,18 @@ class OpenCVTemplateRecognizer(CardRecognizer):
             if not overlapped:
                 kept.append(hit)
 
-        # Sort left-to-right (single-row hand ignores vertical pop-up; multi-row plays sort row then x)
+        # Sort left-to-right (single-row hand ignores vertical pop-up; multi-row plays cluster y rows)
         if vertical_tolerant_nms:
             kept.sort(key=lambda item: item[1])
         else:
-            kept.sort(key=lambda item: (item[2] // max(1, item[4]), item[1]))
+            kept.sort(key=lambda item: item[2])
+            rows: list[list[tuple[float, int, int, int, int, Rank]]] = []
+            for item in kept:
+                if not rows or abs(item[2] - rows[-1][0][2]) > max(6, int(item[4] * 0.6)):
+                    rows.append([item])
+                else:
+                    rows[-1].append(item)
+            kept = [it for row in rows for it in sorted(row, key=lambda x: x[1])]
         if debug_boxes is not None:
             for score, hx, hy, hw, hh, rank in kept:
                 debug_boxes.append(
@@ -219,11 +226,14 @@ class OpenCVTemplateRecognizer(CardRecognizer):
         best_ll_seat, best_ll_score = max(landlord_scores.items(), key=lambda kv: kv[1])
         landlord_seat = best_ll_seat if best_ll_score >= icon_thr else None
 
+        has_game_over = self._match_icon_score(img, "game_over", "game_over", debug_boxes) >= icon_thr
         has_bid = self._match_icon_score(img, "btn_bid", "btn_bid", debug_boxes) >= icon_thr
         has_double = self._match_icon_score(img, "btn_double", "btn_double", debug_boxes) >= icon_thr
         has_play = self._match_icon_score(img, "btn_play", "btn_play", debug_boxes) >= icon_thr
 
-        if has_double:
+        if has_game_over:
+            phase_hint = GamePhase.GAME_OVER
+        elif has_double:
             phase_hint = GamePhase.DOUBLING
         elif has_bid:
             phase_hint = GamePhase.BIDDING

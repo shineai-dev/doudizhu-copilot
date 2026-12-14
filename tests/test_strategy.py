@@ -107,3 +107,38 @@ def test_douzero_missing_weights_raises_clear_error(tmp_path: Path):
     )
     with pytest.raises(StrategyError, match="weights"):
         strategy.recommend(state)
+
+
+def test_douzero_win_rate_is_continuous_and_none_role_raises(tmp_path: Path):
+    _write_dummy_weights(tmp_path)
+    strategy = DouZeroStrategy(weights_dir=tmp_path, top_k=3, device="cpu")
+
+    # Continuous monotonic win rate across ±1.0 boundary and extreme values
+    assert strategy._raw_to_win_rate(1.01) >= strategy._raw_to_win_rate(1.0)
+    assert strategy._raw_to_win_rate(-1.01) <= strategy._raw_to_win_rate(-1.0)
+    assert 0.0 <= strategy._raw_to_win_rate(-1000.0) <= 1.0
+
+    # None my_role must raise StrategyError instead of silently assuming LANDLORD
+    state_no_role = GameState(
+        phase=GamePhase.PLAYING,
+        my_role=None,
+        my_hand=Counter([Rank.THREE, Rank.A]),
+        remaining_cards=Counter(FULL_DECK),
+    )
+    with pytest.raises(StrategyError, match="role"):
+        strategy.recommend(state_no_role)
+
+    # Self's own last_move must encode as zeros in last_move_vec (free lead)
+    from doudizhu_copilot.strategy.douzero_model import encode_state_batch
+
+    state_self_last = GameState(
+        phase=GamePhase.PLAYING,
+        landlord_seat=Seat.SELF,
+        my_role=Role.LANDLORD,
+        my_hand=Counter([Rank.THREE, Rank.A]),
+        remaining_cards=Counter(FULL_DECK),
+        last_move=PlayRecord(seat=Seat.SELF, cards=(Rank.K,)),
+    )
+    _, x_batch = encode_state_batch(state_self_last, [(Rank.THREE,)])
+    # last_move_vec occupies indices [108:162]
+    assert x_batch[0, 108:162].sum() == 0.0

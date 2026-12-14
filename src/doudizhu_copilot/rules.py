@@ -63,107 +63,99 @@ def _find_consecutive_runs(ids: list[int], min_len: int) -> list[list[int]]:
     return runs
 
 
-def classify_move(cards: Sequence[Rank]) -> ParsedMove | None:
+def classify_move_candidates(cards: Sequence[Rank]) -> list[ParsedMove]:
+    """Return all valid move interpretations (e.g. 4-triple can be AIRPLANE(4) or AIRPLANE_SINGLES(3))."""
     sorted_cards = _sort_cards(cards)
     n = len(sorted_cards)
     if n == 0:
-        return ParsedMove(MoveType.PASS, 0, 0, ())
+        return [ParsedMove(MoveType.PASS, 0, 0, ())]
 
     counts = Counter(c.douzero_id() for c in sorted_cards)
     unique_ids = sorted(counts.keys())
     freq_groups: dict[int, list[int]] = {1: [], 2: [], 3: [], 4: []}
     for cid, cnt in counts.items():
         if cnt > 4:
-            return None
+            return []
         freq_groups[cnt].append(cid)
     for k in freq_groups:
         freq_groups[k].sort()
 
-    # Rocket
+    results: list[ParsedMove] = []
     if n == 2 and unique_ids == [20, 30]:
-        return ParsedMove(MoveType.ROCKET, 30, 1, sorted_cards)
-    # Single
+        return [ParsedMove(MoveType.ROCKET, 30, 1, sorted_cards)]
     if n == 1:
-        return ParsedMove(MoveType.SINGLE, unique_ids[0], 1, sorted_cards)
-    # Pair
+        return [ParsedMove(MoveType.SINGLE, unique_ids[0], 1, sorted_cards)]
     if n == 2 and len(unique_ids) == 1:
-        return ParsedMove(MoveType.PAIR, unique_ids[0], 1, sorted_cards)
-    # Triple
+        return [ParsedMove(MoveType.PAIR, unique_ids[0], 1, sorted_cards)]
     if n == 3 and len(unique_ids) == 1:
-        return ParsedMove(MoveType.TRIPLE, unique_ids[0], 1, sorted_cards)
-    # Bomb
+        return [ParsedMove(MoveType.TRIPLE, unique_ids[0], 1, sorted_cards)]
     if n == 4 and len(unique_ids) == 1:
-        return ParsedMove(MoveType.BOMB, unique_ids[0], 1, sorted_cards)
-    # Triple + Single
+        return [ParsedMove(MoveType.BOMB, unique_ids[0], 1, sorted_cards)]
     if n == 4 and len(freq_groups[3]) == 1 and len(freq_groups[1]) == 1:
-        return ParsedMove(MoveType.TRIPLE_SINGLE, freq_groups[3][0], 1, sorted_cards)
-    # Triple + Pair
+        return [ParsedMove(MoveType.TRIPLE_SINGLE, freq_groups[3][0], 1, sorted_cards)]
     if n == 5 and len(freq_groups[3]) == 1 and len(freq_groups[2]) == 1:
-        return ParsedMove(MoveType.TRIPLE_PAIR, freq_groups[3][0], 1, sorted_cards)
-    # Straight (5+ singles)
+        return [ParsedMove(MoveType.TRIPLE_PAIR, freq_groups[3][0], 1, sorted_cards)]
     if n >= 5 and len(freq_groups[1]) == n and _is_consecutive(unique_ids):
-        return ParsedMove(MoveType.STRAIGHT, unique_ids[0], n, sorted_cards)
-    # Double straight (3+ pairs)
+        return [ParsedMove(MoveType.STRAIGHT, unique_ids[0], n, sorted_cards)]
     if n >= 6 and n % 2 == 0 and len(freq_groups[2]) == n // 2 and _is_consecutive(unique_ids):
-        return ParsedMove(MoveType.DOUBLE_STRAIGHT, unique_ids[0], n // 2, sorted_cards)
-    # Four with two singles (4 + 2)
+        return [ParsedMove(MoveType.DOUBLE_STRAIGHT, unique_ids[0], n // 2, sorted_cards)]
     if n == 6 and len(freq_groups[4]) == 1:
-        return ParsedMove(MoveType.FOUR_TWO_SINGLES, freq_groups[4][0], 1, sorted_cards)
-    # Four with two pairs (4 + 2 + 2)
-    if n == 8 and len(freq_groups[4]) == 1 and (
-        len(freq_groups[2]) == 2 or len(freq_groups[4]) == 2
-    ):
-        return ParsedMove(MoveType.FOUR_TWO_PAIRS, freq_groups[4][0], 1, sorted_cards)
-    if n == 8 and len(freq_groups[4]) == 2:
-        return ParsedMove(MoveType.FOUR_TWO_PAIRS, freq_groups[4][-1], 1, sorted_cards)
+        results.append(ParsedMove(MoveType.FOUR_TWO_SINGLES, freq_groups[4][0], 1, sorted_cards))
+    if n == 8 and len(freq_groups[4]) == 1 and len(freq_groups[2]) == 2:
+        results.append(ParsedMove(MoveType.FOUR_TWO_PAIRS, freq_groups[4][0], 1, sorted_cards))
+    elif n == 8 and len(freq_groups[4]) == 2:
+        results.append(ParsedMove(MoveType.FOUR_TWO_PAIRS, freq_groups[4][-1], 1, sorted_cards))
 
-    # Airplanes: find consecutive triple chains (count >= 3, id <= 14)
     triple_candidates = sorted(cid for cid, cnt in counts.items() if cnt >= 3 and cid <= _STRAIGHT_LIMIT)
     runs = _find_consecutive_runs(triple_candidates, min_len=2)
-    # Check longest chains first
     for chain in sorted(runs, key=lambda r: (len(r), r[0]), reverse=True):
         k = len(chain)
-        # Pure airplane
+        rem = Counter(counts)
+        for cid in chain:
+            rem[cid] -= 3
+            if rem[cid] == 0:
+                del rem[cid]
         if n == 3 * k:
-            return ParsedMove(MoveType.AIRPLANE, chain[0], k, sorted_cards)
-        # Airplane + k singles
-        if n == 4 * k:
-            return ParsedMove(MoveType.AIRPLANE_SINGLES, chain[0], k, sorted_cards)
-        # Airplane + k pairs
-        if n == 5 * k:
-            rem = Counter(counts)
-            for cid in chain:
-                rem[cid] -= 3
-                if rem[cid] == 0:
-                    del rem[cid]
-            if all(cnt % 2 == 0 for cnt in rem.values()):
-                return ParsedMove(MoveType.AIRPLANE_PAIRS, chain[0], k, sorted_cards)
+            results.append(ParsedMove(MoveType.AIRPLANE, chain[0], k, sorted_cards))
+        elif n == 4 * k and all(cid not in chain for cid in rem):
+            results.append(ParsedMove(MoveType.AIRPLANE_SINGLES, chain[0], k, sorted_cards))
+        elif n == 5 * k and all(cid not in chain and cnt % 2 == 0 for cid, cnt in rem.items()):
+            results.append(ParsedMove(MoveType.AIRPLANE_PAIRS, chain[0], k, sorted_cards))
 
-    return None
+    return results
+
+
+def classify_move(cards: Sequence[Rank]) -> ParsedMove | None:
+    candidates = classify_move_candidates(cards)
+    return candidates[0] if candidates else None
 
 
 def can_beat(candidate: Sequence[Rank], target: Sequence[Rank] | None) -> bool:
-    cand = classify_move(candidate)
-    if cand is None:
+    cand_list = classify_move_candidates(candidate)
+    if not cand_list:
         return False
     if target is None or len(target) == 0:
-        return cand.move_type != MoveType.PASS
-    tgt = classify_move(target)
-    if tgt is None:
+        return any(c.move_type != MoveType.PASS for c in cand_list)
+    tgt_list = classify_move_candidates(target)
+    if not tgt_list:
         return False
-    if cand.move_type == MoveType.PASS:
-        return False
-    if tgt.move_type == MoveType.ROCKET:
-        return False
-    if cand.move_type == MoveType.ROCKET:
-        return True
-    if cand.move_type == MoveType.BOMB and tgt.move_type != MoveType.BOMB:
-        return True
-    return (
-        cand.move_type == tgt.move_type
-        and cand.length == tgt.length
-        and cand.main_rank > tgt.main_rank
-    )
+    for cand in cand_list:
+        if cand.move_type == MoveType.PASS:
+            continue
+        for tgt in tgt_list:
+            if tgt.move_type == MoveType.ROCKET:
+                continue
+            if cand.move_type == MoveType.ROCKET:
+                return True
+            if cand.move_type == MoveType.BOMB and tgt.move_type != MoveType.BOMB:
+                return True
+            if (
+                cand.move_type == tgt.move_type
+                and cand.length == tgt.length
+                and cand.main_rank > tgt.main_rank
+            ):
+                return True
+    return False
 
 
 def _ids_to_ranks(ids: Sequence[int]) -> tuple[Rank, ...]:
