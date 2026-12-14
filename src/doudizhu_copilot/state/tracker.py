@@ -30,6 +30,7 @@ def _obs_signature(obs: FrameObservation) -> tuple:
     return (
         obs.ui_phase_hint,
         obs.landlord_seat,
+        obs.active_seat == Seat.SELF,
         obs.active_seat,
         tuple(sorted(obs.my_hand, key=lambda r: r.douzero_id())),
         tuple(sorted(obs.bottom_cards, key=lambda r: r.douzero_id())),
@@ -42,13 +43,21 @@ def _obs_signature(obs: FrameObservation) -> tuple:
 
 
 class GameStateTracker:
-    """Debounced, turn-clock-driven game state machine and independent 54-card counter."""
+    """Debounced Self-Turn Snapshot state machine and independent 54-card counter.
 
-    def __init__(self, debounce_frames: int = 3) -> None:
+    Because Happy Dou Dizhu keeps both opponents' latest played cards / '不出'
+    visible on the table when it becomes SELF's turn, committing the previous
+    round snapshot once on each `is_my_turn` (False -> True) rising edge avoids
+    opponent-clock-skin noise, missed fast plays, and play-history ping-ponging.
+    """
+
+    def __init__(self, debounce_frames: int = 2) -> None:
         self.debounce_frames = max(1, int(debounce_frames))
         self._last_sig: tuple | None = None
         self._sig_streak: int = 0
         self._state: GameState = GameState()
+        self._on_self_turn: bool = False
+        self._last_self_turn_hand: Counter[Rank] | None = None
 
     @property
     def state(self) -> GameState:
@@ -58,6 +67,8 @@ class GameStateTracker:
         self._last_sig = None
         self._sig_streak = 0
         self._state = GameState()
+        self._on_self_turn = False
+        self._last_self_turn_hand = None
         return self._state
 
     def _compute_hand_counts(
@@ -90,9 +101,10 @@ class GameStateTracker:
 
     def resync_hand(self, hand: Sequence[Rank]) -> GameState:
         new_hand = Counter(hand)
-        counts = dict(self._state.hand_counts)
-        counts[Seat.SELF] = sum(new_hand.values())
+        counts = self._compute_hand_counts(self._state.landlord_seat, new_hand, self._state.play_history)
         rem = self._compute_remaining(new_hand, self._state.play_history)
+        if self._on_self_turn:
+            self._last_self_turn_hand = Counter(new_hand)
         self._state = GameState(
             phase=self._state.phase,
             landlord_seat=self._state.landlord_seat,
@@ -110,7 +122,6 @@ class GameStateTracker:
     def _compute_last_move(self, history: Sequence[PlayRecord]) -> PlayRecord | None:
         if not history:
             return None
-        # Two consecutive passes clear the active target move
         if len(history) >= 2 and history[-1].is_pass and history[-2].is_pass:
             return None
         for rec in reversed(history):
@@ -118,9 +129,84 @@ class GameStateTracker:
                 return rec
         return None
 
+    def _make_opponent_record(
+        self,
+        seat: Seat,
+        obs: FrameObservation,
+        history: Sequence[PlayRecord],
+    ) -> PlayRecord:
+        played = tuple(sorted(obs.played_cards.get(seat, ()), key=lambda r: r.douzero_id()))
+        passed = bool(obs.pass_flags.get(seat, False))
+        if passed or not played:
+            return PlayRecord(seat=seat, cards=())
+        running_last = self._compute_last_move(history)
+        target = (
+            running_last.cards
+            if (running_last is not None and running_last.seat != seat and not running_last.is_pass)
+            else None
+        )
+        if not can_beat(played, target):
+            return PlayRecord(seat=seat, cards=())
+        return PlayRecord(seat=seat, cards=played)
+
+    def _commit_self_turn_snapshot(self, cur: GameState, obs: FrameObservation) -> GameState:
+        """Commit previous round actions once on the rising edge of SELF's turn."""
+        history = list(cur.play_history)
+        cur_hand = Counter(obs.my_hand) if obs.my_hand else Counter(cur.my_hand)
+        ll = cur.landlord_seat
+        if sum(cur_hand.values()) >= 18:
+            ll = Seat.SELF
+        elif obs.landlord_seat is not None:
+            ll = obs.landlord_seat
+
+        if self._last_self_turn_hand is None:
+            # First time SELF's turn arrives in this round
+            if ll == Seat.RIGHT:
+                history.append(self._make_opponent_record(Seat.RIGHT, obs, history))
+                history.append(self._make_opponent_record(Seat.LEFT, obs, history))
+            elif ll == Seat.LEFT:
+                history.append(self._make_opponent_record(Seat.LEFT, obs, history))
+            # If ll == Seat.SELF, SELF leads first -> no opponent moves yet
+        else:
+            # Subsequent SELF turns: commit SELF's previous move (hand diff), then RIGHT, then LEFT
+            prev_len = sum(self._last_self_turn_hand.values())
+            cur_len = sum(cur_hand.values())
+            if cur_len < prev_len:
+                diff = self._last_self_turn_hand - cur_hand
+                played_self = tuple(sorted(diff.elements(), key=lambda r: r.douzero_id()))
+                history.append(PlayRecord(seat=Seat.SELF, cards=played_self))
+            else:
+                history.append(PlayRecord(seat=Seat.SELF, cards=()))
+
+            history.append(self._make_opponent_record(Seat.RIGHT, obs, history))
+            history.append(self._make_opponent_record(Seat.LEFT, obs, history))
+
+        self._last_self_turn_hand = Counter(cur_hand)
+        self._on_self_turn = True
+
+        counts = self._compute_hand_counts(ll, cur_hand, history)
+        phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
+        last_move = self._compute_last_move(history)
+        if obs.pass_flags.get(Seat.RIGHT) and obs.pass_flags.get(Seat.LEFT):
+            last_move = None
+
+        return GameState(
+            phase=phase,
+            landlord_seat=ll,
+            my_role=_seat_to_role(ll),
+            my_hand=cur_hand,
+            remaining_cards=self._compute_remaining(cur_hand, history),
+            hand_counts=counts,
+            bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
+            play_history=tuple(history),
+            last_move=last_move,
+            active_seat=Seat.SELF if phase == GamePhase.PLAYING else None,
+        )
+
     def _initialize_playing_state(self, obs: FrameObservation) -> GameState:
+        self._on_self_turn = False
+        self._last_self_turn_hand = None
         my_hand = Counter(obs.my_hand) if obs.my_hand else Counter(self._state.my_hand)
-        # Mathematical invariant: a peasant NEVER holds >= 18 cards
         if sum(my_hand.values()) >= 18:
             ll: Seat | None = Seat.SELF
         else:
@@ -129,83 +215,32 @@ class GameStateTracker:
                 ll = obs.active_seat
         my_role = _seat_to_role(ll)
         bottom = obs.bottom_cards if len(obs.bottom_cards) == 3 else self._state.bottom_cards
-        hand_counts = {
-            Seat.SELF: 20 if ll == Seat.SELF else 17,
-            Seat.RIGHT: 20 if ll == Seat.RIGHT else 17,
-            Seat.LEFT: 20 if ll == Seat.LEFT else 17,
-        }
-        rem = self._compute_remaining(my_hand, ())
-        base_state = GameState(
+        counts = self._compute_hand_counts(ll, my_hand, ())
+        base = GameState(
             phase=GamePhase.PLAYING,
             landlord_seat=ll,
             my_role=my_role,
             my_hand=my_hand,
-            remaining_cards=rem,
-            hand_counts=hand_counts,
+            remaining_cards=self._compute_remaining(my_hand, ()),
+            hand_counts=counts,
             bottom_cards=bottom,
             play_history=(),
             last_move=None,
-            active_seat=ll or obs.active_seat,
+            active_seat=obs.active_seat or ll,
         )
-        # If Landlord already acted before PLAYING frames stabilized, commit the opening turn(s)
-        if ll is not None and obs.active_seat is not None and obs.active_seat != ll:
-            self._state = base_state
-            return self._commit_turn_transition(ll, obs.active_seat, obs)
-        return base_state
+        if obs.active_seat == Seat.SELF:
+            return self._commit_self_turn_snapshot(base, obs)
+        return base
 
-    def _commit_turn_transition(
-        self,
-        prev_seat: Seat,
-        next_seat: Seat,
-        obs: FrameObservation,
-    ) -> GameState:
-        history = list(self._state.play_history)
-        counts = dict(self._state.hand_counts)
-        my_hand = Counter(self._state.my_hand)
-
-        # Walk counter-clockwise from prev_seat until next_seat (usually 1 step, at most 2 if a fast pass was skipped)
-        cursor = prev_seat
-        steps = 0
-        while cursor != next_seat and steps < 3:
-            played = tuple(sorted(obs.played_cards.get(cursor, ()), key=lambda r: r.douzero_id()))
-            passed = bool(obs.pass_flags.get(cursor, False))
-            running_last = self._compute_last_move(history)
-            target_cards = (
-                running_last.cards
-                if (running_last is not None and running_last.seat != cursor and not running_last.is_pass)
-                else None
-            )
-            valid_play = bool(played) and not passed and can_beat(played, target_cards)
-            if not valid_play:
-                record = PlayRecord(seat=cursor, cards=())
-            else:
-                record = PlayRecord(seat=cursor, cards=played)
-                counts[cursor] = max(0, counts.get(cursor, 0) - len(played))
-                if cursor == Seat.SELF:
-                    my_hand.subtract(played)
-                    my_hand = Counter({r: c for r, c in my_hand.items() if c > 0})
-                    if obs.my_hand and len(obs.my_hand) == counts[Seat.SELF]:
-                        my_hand = Counter(obs.my_hand)
-            history.append(record)
-            cursor = cursor.next_counterclockwise()
-            steps += 1
-
-        bottom = obs.bottom_cards if len(obs.bottom_cards) == 3 else self._state.bottom_cards
-        phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
-        last_move = self._compute_last_move(history)
-        rem = self._compute_remaining(my_hand, history)
-
+    def _start_bidding_state(self, obs: FrameObservation) -> GameState:
+        self._on_self_turn = False
+        self._last_self_turn_hand = None
+        my_hand = Counter(obs.my_hand)
         return GameState(
-            phase=phase,
-            landlord_seat=self._state.landlord_seat,
-            my_role=self._state.my_role,
+            phase=GamePhase.BIDDING,
             my_hand=my_hand,
-            remaining_cards=rem,
-            hand_counts=counts,
-            bottom_cards=bottom,
-            play_history=tuple(history),
-            last_move=last_move,
-            active_seat=next_seat if phase == GamePhase.PLAYING else None,
+            remaining_cards=self._compute_remaining(my_hand, ()),
+            hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
         )
 
     def update(self, obs: FrameObservation) -> GameState:
@@ -224,22 +259,16 @@ class GameStateTracker:
 
         if cur.phase == GamePhase.IDLE:
             if hint == GamePhase.PLAYING and (
-                obs.landlord_seat is not None or len(obs.my_hand) == 20 or obs.active_seat is not None
+                obs.landlord_seat is not None or len(obs.my_hand) >= 18 or obs.active_seat is not None
             ):
                 self._state = self._initialize_playing_state(obs)
             elif hint == GamePhase.BIDDING or len(obs.my_hand) == 17:
-                my_hand = Counter(obs.my_hand)
-                self._state = GameState(
-                    phase=GamePhase.BIDDING,
-                    my_hand=my_hand,
-                    remaining_cards=self._compute_remaining(my_hand, ()),
-                    hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
-                )
+                self._state = self._start_bidding_state(obs)
             return self._state
 
         if cur.phase == GamePhase.BIDDING:
             if hint == GamePhase.DOUBLING or (obs.landlord_seat is not None and hint != GamePhase.PLAYING):
-                ll = obs.landlord_seat
+                ll = Seat.SELF if len(obs.my_hand) >= 18 else obs.landlord_seat
                 my_hand = Counter(obs.my_hand) if obs.my_hand else cur.my_hand
                 bottom = obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards
                 self._state = GameState(
@@ -248,35 +277,25 @@ class GameStateTracker:
                     my_role=_seat_to_role(ll),
                     my_hand=my_hand,
                     remaining_cards=self._compute_remaining(my_hand, ()),
-                    hand_counts={
-                        Seat.SELF: sum(my_hand.values()),
-                        Seat.RIGHT: 20 if ll == Seat.RIGHT else 17,
-                        Seat.LEFT: 20 if ll == Seat.LEFT else 17,
-                    },
+                    hand_counts=self._compute_hand_counts(ll, my_hand, ()),
                     bottom_cards=bottom,
                 )
             elif hint == GamePhase.PLAYING and (
                 obs.landlord_seat is not None
                 or cur.landlord_seat is not None
-                or len(obs.my_hand) == 20
+                or len(obs.my_hand) >= 18
                 or obs.active_seat is not None
             ):
                 self._state = self._initialize_playing_state(obs)
             elif obs.my_hand and len(obs.my_hand) >= 17:
-                my_hand = Counter(obs.my_hand)
-                self._state = GameState(
-                    phase=GamePhase.BIDDING,
-                    my_hand=my_hand,
-                    remaining_cards=self._compute_remaining(my_hand, ()),
-                    hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
-                )
+                self._state = self._start_bidding_state(obs)
             return self._state
 
         if cur.phase == GamePhase.DOUBLING:
             if hint == GamePhase.PLAYING and obs.active_seat is not None:
                 self._state = self._initialize_playing_state(obs)
             else:
-                ll = obs.landlord_seat or cur.landlord_seat
+                ll = Seat.SELF if len(obs.my_hand) >= 18 else (obs.landlord_seat or cur.landlord_seat)
                 my_hand = Counter(obs.my_hand) if obs.my_hand else cur.my_hand
                 bottom = obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards
                 self._state = GameState(
@@ -285,23 +304,18 @@ class GameStateTracker:
                     my_role=_seat_to_role(ll),
                     my_hand=my_hand,
                     remaining_cards=self._compute_remaining(my_hand, ()),
-                    hand_counts=cur.hand_counts,
+                    hand_counts=self._compute_hand_counts(ll, my_hand, ()),
                     bottom_cards=bottom,
                 )
             return self._state
 
         if cur.phase == GamePhase.PLAYING:
             if hint == GamePhase.BIDDING:
-                my_hand = Counter(obs.my_hand)
-                self._state = GameState(
-                    phase=GamePhase.BIDDING,
-                    my_hand=my_hand,
-                    remaining_cards=self._compute_remaining(my_hand, ()),
-                    hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
-                )
+                self._state = self._start_bidding_state(obs)
                 return self._state
 
             if hint == GamePhase.GAME_OVER:
+                self._on_self_turn = False
                 self._state = GameState(
                     phase=GamePhase.GAME_OVER,
                     landlord_seat=cur.landlord_seat,
@@ -316,7 +330,36 @@ class GameStateTracker:
                 )
                 return self._state
 
-            # Live self-correction for landlord role & recovered/settled hand cards
+            # Check if SELF won on their last play (hand emptied, turn clock vanished)
+            if obs.active_seat != Seat.SELF and self._on_self_turn:
+                self._on_self_turn = False
+                if (
+                    obs.active_seat is None
+                    and self._last_self_turn_hand is not None
+                    and len(obs.my_hand) == 0
+                    and obs.played_cards.get(Seat.SELF)
+                ):
+                    played_self = tuple(
+                        sorted(obs.played_cards[Seat.SELF], key=lambda r: r.douzero_id())
+                    )
+                    history = list(cur.play_history) + [PlayRecord(seat=Seat.SELF, cards=played_self)]
+                    empty_hand: Counter[Rank] = Counter()
+                    counts = self._compute_hand_counts(cur.landlord_seat, empty_hand, history)
+                    self._state = GameState(
+                        phase=GamePhase.GAME_OVER,
+                        landlord_seat=cur.landlord_seat,
+                        my_role=cur.my_role,
+                        my_hand=empty_hand,
+                        remaining_cards=self._compute_remaining(empty_hand, history),
+                        hand_counts=counts,
+                        bottom_cards=cur.bottom_cards,
+                        play_history=tuple(history),
+                        last_move=self._compute_last_move(history),
+                        active_seat=None,
+                    )
+                    return self._state
+
+            # Live self-correction for landlord role & recovered fuller hand
             corrected_ll = cur.landlord_seat
             if len(obs.my_hand) >= 18:
                 corrected_ll = Seat.SELF
@@ -324,91 +367,35 @@ class GameStateTracker:
                 corrected_ll = obs.landlord_seat
 
             corrected_hand = cur.my_hand
-            corrected_counts = dict(cur.hand_counts)
             if obs.my_hand:
-                obs_hand_counter = Counter(obs.my_hand)
-                cur_hand_len = sum(cur.my_hand.values())
-                # Always accept recovered fuller hand (>= cur_hand_len) or clean same-size correction
-                if len(obs.my_hand) >= cur_hand_len and obs_hand_counter != cur.my_hand:
-                    corrected_hand = obs_hand_counter
-                    corrected_counts[Seat.SELF] = len(obs.my_hand)
+                obs_counter = Counter(obs.my_hand)
+                if len(obs.my_hand) >= sum(cur.my_hand.values()) and obs_counter != cur.my_hand:
+                    corrected_hand = obs_counter
+                    if self._on_self_turn:
+                        self._last_self_turn_hand = Counter(corrected_hand)
 
             if corrected_ll != cur.landlord_seat or corrected_hand != cur.my_hand:
-                corrected_counts = self._compute_hand_counts(corrected_ll, corrected_hand, cur.play_history)
                 cur = GameState(
                     phase=cur.phase,
                     landlord_seat=corrected_ll,
                     my_role=_seat_to_role(corrected_ll),
                     my_hand=corrected_hand,
                     remaining_cards=self._compute_remaining(corrected_hand, cur.play_history),
-                    hand_counts=corrected_counts,
+                    hand_counts=self._compute_hand_counts(corrected_ll, corrected_hand, cur.play_history),
                     bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
                     play_history=cur.play_history,
                     last_move=cur.last_move,
-                    active_seat=cur.active_seat,
+                    active_seat=obs.active_seat,
                 )
                 self._state = cur
 
-            if (
-                obs.active_seat is not None
-                and cur.active_seat is not None
-                and obs.active_seat != cur.active_seat
-            ):
-                self._state = self._commit_turn_transition(cur.active_seat, obs.active_seat, obs)
-            elif obs.active_seat == Seat.SELF and cur.active_seat == Seat.SELF:
-                # Fallback if opponent turns completed faster than debounce (SELF -> RIGHT -> LEFT -> SELF):
-                # sync shrunken hand and any newly visible opponent target move so AI re-recommends.
-                new_hand = cur.my_hand
-                counts = dict(cur.hand_counts)
-                history = list(cur.play_history)
-                changed = False
+            # Rising edge of SELF's turn: commit previous round snapshot ONCE!
+            if obs.active_seat == Seat.SELF and not self._on_self_turn:
+                self._state = self._commit_self_turn_snapshot(cur, obs)
+                return self._state
 
-                if obs.my_hand and len(obs.my_hand) < sum(cur.my_hand.values()):
-                    obs_hand = Counter(obs.my_hand)
-                    diff = cur.my_hand - obs_hand
-                    if diff and sum(diff.values()) == sum(cur.my_hand.values()) - len(obs.my_hand):
-                        played_self = tuple(sorted(diff.elements(), key=lambda r: r.douzero_id()))
-                        history.append(PlayRecord(seat=Seat.SELF, cards=played_self))
-                        new_hand = obs_hand
-                        counts[Seat.SELF] = len(obs.my_hand)
-                        changed = True
-
-                # Check opponent plays visible on table (RIGHT then LEFT)
-                for opp in (Seat.RIGHT, Seat.LEFT):
-                    opp_cards = tuple(sorted(obs.played_cards.get(opp, ()), key=lambda r: r.douzero_id()))
-                    opp_pass = bool(obs.pass_flags.get(opp, False))
-                    if opp_cards and not opp_pass:
-                        already_recorded = cur.last_move is not None and cur.last_move.seat == opp and cur.last_move.cards == opp_cards
-                        if not already_recorded:
-                            history.append(PlayRecord(seat=opp, cards=opp_cards))
-                            counts[opp] = max(0, counts.get(opp, 0) - len(opp_cards))
-                            changed = True
-
-                if changed:
-                    last_move = self._compute_last_move(history)
-                    # If both opponents passed after our play, table is free for SELF
-                    if obs.pass_flags.get(Seat.RIGHT) and obs.pass_flags.get(Seat.LEFT):
-                        last_move = None
-                    self._state = GameState(
-                        phase=cur.phase,
-                        landlord_seat=cur.landlord_seat,
-                        my_role=cur.my_role,
-                        my_hand=new_hand,
-                        remaining_cards=self._compute_remaining(new_hand, history),
-                        hand_counts=counts,
-                        bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
-                        play_history=tuple(history),
-                        last_move=last_move,
-                        active_seat=Seat.SELF,
-                    )
-            elif obs.active_seat is None and cur.active_seat is not None:
-                # Winning play: turn clock vanishes when active player empties their hand
-                final_played = tuple(sorted(obs.played_cards.get(cur.active_seat, ()), key=lambda r: r.douzero_id()))
-                if final_played and len(final_played) == cur.hand_counts.get(cur.active_seat, -1):
-                    self._state = self._commit_turn_transition(
-                        cur.active_seat, cur.active_seat.next_counterclockwise(), obs
-                    )
-            elif obs.active_seat is not None and cur.active_seat is None:
+            # While waiting on opponents (not SELF's turn), just reflect active_seat without duplicating history
+            if obs.active_seat != cur.active_seat:
                 self._state = GameState(
                     phase=cur.phase,
                     landlord_seat=cur.landlord_seat,
@@ -425,13 +412,7 @@ class GameStateTracker:
 
         if cur.phase == GamePhase.GAME_OVER:
             if hint == GamePhase.BIDDING or len(obs.my_hand) == 17:
-                my_hand = Counter(obs.my_hand)
-                self._state = GameState(
-                    phase=GamePhase.BIDDING,
-                    my_hand=my_hand,
-                    remaining_cards=self._compute_remaining(my_hand, ()),
-                    hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
-                )
+                self._state = self._start_bidding_state(obs)
             return self._state
 
         return self._state
