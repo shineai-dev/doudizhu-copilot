@@ -35,6 +35,10 @@ class ScrcpyConnectionConfig:
     adb_path: str | None = None
     startup_timeout_sec: float = 8.0
     attach_existing: bool = False
+    max_size: int = 1280
+    window_x: int = 20
+    window_y: int = 40
+    window_width: int = 960
 
 
 class ScrcpyCapture(CaptureSource):
@@ -75,14 +79,24 @@ class ScrcpyCapture(CaptureSource):
         env["TEMP"] = str(adb_tmp)
         return env
 
+    def _find_window_hwnd(self, title: str) -> int | None:
+        try:
+            import win32gui  # type: ignore
+        except ImportError as exc:
+            raise CaptureError("pywin32 is required for Windows window capture.") from exc
+        hwnd = win32gui.FindWindow(None, title)
+        if not hwnd or not win32gui.IsWindowVisible(hwnd):
+            return None
+        return int(hwnd)
+
     def _find_window_rect(self, title: str) -> tuple[int, int, int, int] | None:
         try:
             import win32gui  # type: ignore
         except ImportError as exc:
             raise CaptureError("pywin32 is required for Windows window capture.") from exc
 
-        hwnd = win32gui.FindWindow(None, title)
-        if not hwnd or not win32gui.IsWindowVisible(hwnd):
+        hwnd = self._find_window_hwnd(title)
+        if not hwnd:
             return None
         left, top, right, bottom = win32gui.GetClientRect(hwnd)
         w = right - left
@@ -91,6 +105,62 @@ class ScrcpyCapture(CaptureSource):
             return None
         screen_left, screen_top = win32gui.ClientToScreen(hwnd, (0, 0))
         return (screen_left, screen_top, w, h)
+
+    @staticmethod
+    def _grab_printwindow(hwnd: int, width: int, height: int) -> np.ndarray | None:
+        """Capture window surface even when occluded by an always-on-top overlay."""
+        if sys.platform != "win32":
+            return None
+        try:
+            import win32gui  # type: ignore
+            import win32ui  # type: ignore
+        except ImportError:
+            return None
+
+        hwnd_dc = None
+        mfc_dc = None
+        save_dc = None
+        bitmap = None
+        try:
+            hwnd_dc = win32gui.GetDC(hwnd)
+            mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+            save_dc = mfc_dc.CreateCompatibleDC()
+            bitmap = win32ui.CreateBitmap()
+            bitmap.CreateCompatibleBitmap(mfc_dc, width, height)
+            save_dc.SelectObject(bitmap)
+            # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3
+            ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 3)
+            if not ok:
+                return None
+            raw = bitmap.GetBitmapBits(True)
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 4))
+            bgr = arr[:, :, :3].copy()
+            if int(bgr.max()) == 0:
+                return None
+            return bgr
+        except Exception:
+            return None
+        finally:
+            if bitmap is not None:
+                try:
+                    win32gui.DeleteObject(bitmap.GetHandle())
+                except Exception:
+                    pass
+            if save_dc is not None:
+                try:
+                    save_dc.DeleteDC()
+                except Exception:
+                    pass
+            if mfc_dc is not None:
+                try:
+                    mfc_dc.DeleteDC()
+                except Exception:
+                    pass
+            if hwnd_dc is not None:
+                try:
+                    win32gui.ReleaseDC(hwnd, hwnd_dc)
+                except Exception:
+                    pass
 
     @staticmethod
     def _enable_dpi_awareness() -> None:
@@ -105,7 +175,20 @@ class ScrcpyCapture(CaptureSource):
         if not self.config.attach_existing:
             scrcpy_bin = self._resolve_binary("scrcpy", self.config.scrcpy_path)
             sub_env = self._adb_env(scrcpy_bin)
-            cmd = [scrcpy_bin, "--window-title", self.config.window_title, "--no-audio"]
+            cmd = [
+                scrcpy_bin,
+                "--window-title",
+                self.config.window_title,
+                "--no-audio",
+                "--max-size",
+                str(self.config.max_size),
+                "--window-x",
+                str(self.config.window_x),
+                "--window-y",
+                str(self.config.window_y),
+                "--window-width",
+                str(self.config.window_width),
+            ]
 
             if self.config.mode == "wifi":
                 if not self.config.wifi_address:
@@ -168,13 +251,18 @@ class ScrcpyCapture(CaptureSource):
             return None
 
         left, top, width, height = rect
-        try:
-            raw = np.asarray(
-                self._sct.grab({"left": left, "top": top, "width": width, "height": height})
-            )
-        except mss.exception.ScreenShotError:
-            return None
-        bgr = raw[:, :, :3].copy()
+        bgr: np.ndarray | None = None
+        hwnd = self._find_window_hwnd(self.config.window_title)
+        if hwnd is not None:
+            bgr = self._grab_printwindow(hwnd, width, height)
+        if bgr is None:
+            try:
+                raw = np.asarray(
+                    self._sct.grab({"left": left, "top": top, "width": width, "height": height})
+                )
+            except mss.exception.ScreenShotError:
+                return None
+            bgr = raw[:, :, :3].copy()
         tw, th = self.config.target_size
         if (width, height) != (tw, th):
             interp = cv2.INTER_AREA if width > tw else cv2.INTER_LINEAR

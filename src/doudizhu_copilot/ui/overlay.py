@@ -68,6 +68,7 @@ class PySide6OverlayWindow(QWidget):
         self.setWindowTitle("doudizhu-copilot")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.setMinimumWidth(420)
+        self.move(1000, 40)
 
         root = QVBoxLayout(self)
 
