@@ -13,3 +13,4 @@ build/
 *.egg-info/
 doudizhu-copilot-adb-*/
 config/history.json
+config/calibration_shots/

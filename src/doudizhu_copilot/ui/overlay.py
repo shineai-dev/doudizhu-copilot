@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from datetime import datetime
 import json
 from pathlib import Path
 
+import cv2
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -87,15 +94,22 @@ class PySide6OverlayWindow(QWidget):
         on_start: Callable[[str, str], bool | None] | None = None,
         on_stop: Callable[[], None] | None = None,
         on_reset: Callable[[], None] | None = None,
+        on_pick_phone_shots: Callable[[str, str, Path], list[Path]] | None = None,
+        on_run_auto_calibrate: Callable[[Path], str] | None = None,
         layout_config: LayoutConfig | None = None,
         history_path: str | Path = "config/history.json",
+        shots_dir: str | Path = "config/calibration_shots",
     ) -> None:
         super().__init__()
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_reset = on_reset
+        self._on_pick_phone_shots = on_pick_phone_shots
+        self._on_run_auto_calibrate = on_run_auto_calibrate
         self._layout_config = layout_config or LayoutConfig.default_happy_doudizhu()
         self._history_store = ConnectionHistoryStore(history_path)
+        self._shots_dir = Path(shots_dir)
+        self._latest_frame: Frame | None = None
 
         self.setWindowTitle("doudizhu-copilot")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
@@ -136,6 +150,21 @@ class PySide6OverlayWindow(QWidget):
 
         ctrl_layout.addLayout(row1)
         ctrl_layout.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        self.pull_shots_btn = QPushButton("手机选图(ADB)")
+        self.snap_btn = QPushButton("截一帧 (F9)")
+        self.adapt_btn = QPushButton("一键适配")
+        self.pull_shots_btn.clicked.connect(self._handle_pull_phone_shots)
+        self.snap_btn.clicked.connect(self._handle_snapshot)
+        self.adapt_btn.clicked.connect(self._handle_auto_calibrate)
+        row3.addWidget(self.pull_shots_btn)
+        row3.addWidget(self.snap_btn)
+        row3.addWidget(self.adapt_btn)
+        ctrl_layout.addLayout(row3)
+
+        self._snap_shortcut = QShortcut(QKeySequence("F9"), self)
+        self._snap_shortcut.activated.connect(self._handle_snapshot)
         root.addWidget(ctrl_box)
 
         # Restore saved connection history
@@ -259,6 +288,54 @@ class PySide6OverlayWindow(QWidget):
         if self._on_reset:
             self._on_reset()
 
+    def _count_calibration_shots(self) -> int:
+        if not self._shots_dir.exists():
+            return 0
+        return sum(1 for p in self._shots_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
+
+    def _handle_snapshot(self) -> None:
+        if self._latest_frame is None:
+            self._show_error("当前暂无投屏画面，请先点击「开始分析」后再按 F9 截帧")
+            return
+        self._shots_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        out_path = self._shots_dir / f"shot_{stamp}.png"
+        cv2.imwrite(str(out_path), self._latest_frame.image)
+        total = self._count_calibration_shots()
+        self.status_msg_label.setText(f"已保存投屏截图: {out_path.name}（共 {total} 张，随时点「一键适配」）")
+        self.status_msg_label.setStyleSheet("color: #0a7d32;")
+
+    def _handle_pull_phone_shots(self) -> None:
+        if not self._on_pick_phone_shots:
+            return
+        idx = self.source_combo.currentIndex()
+        mode = ("usb", "wifi", "video")[idx]
+        target = self.source_input.currentText().strip()
+        try:
+            pulled = self._on_pick_phone_shots(mode, target, self._shots_dir)
+        except Exception as exc:
+            self._show_error(str(exc))
+            return
+        if pulled:
+            total = self._count_calibration_shots()
+            self.status_msg_label.setText(f"已从手机导入 {len(pulled)} 张截图（目录共 {total} 张，请点「一键适配」）")
+            self.status_msg_label.setStyleSheet("color: #0a7d32;")
+
+    def _handle_auto_calibrate(self) -> None:
+        if not self._on_run_auto_calibrate:
+            return
+        if self._count_calibration_shots() == 0:
+            self._show_error("尚未收集截图：请先用「手机选图(ADB)」导入或投屏按 F9 截 3~5 帧")
+            return
+        try:
+            summary = self._on_run_auto_calibrate(self._shots_dir)
+        except Exception as exc:
+            self._show_error(f"自动适配失败: {exc}")
+            return
+        self.status_msg_label.setText("机型自动适配完成！下次「开始分析」自动生效")
+        self.status_msg_label.setStyleSheet("color: #0a7d32;")
+        QMessageBox.information(self, "机型自动适配报告", summary)
+
     def _on_pipeline_stopped(self) -> None:
         self.set_running(False)
 
@@ -275,6 +352,8 @@ class PySide6OverlayWindow(QWidget):
         frame: Frame | None = None,
         observation: FrameObservation | None = None,
     ) -> None:
+        if frame is not None:
+            self._latest_frame = frame
         for rank, lbl in self.counter_labels.items():
             cnt = state.remaining_cards.get(rank, 0)
             lbl.setText(str(cnt))
