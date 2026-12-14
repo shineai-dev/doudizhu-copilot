@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ctypes
+import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Literal
 
@@ -47,13 +50,30 @@ class ScrcpyCapture(CaptureSource):
         if override:
             return override
         found = shutil.which(name)
-        if not found:
-            raise CaptureError(
-                f"Required tool '{name}' was not found on PATH. "
-                "Install scrcpy (which bundles adb), e.g. `winget install Genymobile.scrcpy`, "
-                "or pass an explicit path in ScrcpyConnectionConfig."
-            )
-        return found
+        if found:
+            return found
+        if sys.platform == "win32":
+            winget_root = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+            if winget_root.exists():
+                for match in winget_root.glob(f"Genymobile.scrcpy_*/**/{name}.exe"):
+                    return str(match)
+        raise CaptureError(
+            f"Required tool '{name}' was not found on PATH. "
+            "Install scrcpy (which bundles adb), e.g. `winget install Genymobile.scrcpy`, "
+            "or pass an explicit path in ScrcpyConnectionConfig."
+        )
+
+    @staticmethod
+    def _adb_env(binary_path: str) -> dict[str, str]:
+        env = os.environ.copy()
+        bin_dir = str(Path(binary_path).parent)
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        # Avoid Windows lock contention on shared %TEMP%\adb.log
+        adb_tmp = Path(tempfile.gettempdir()) / f"doudizhu-copilot-adb-{os.getpid()}"
+        adb_tmp.mkdir(parents=True, exist_ok=True)
+        env["TMP"] = str(adb_tmp)
+        env["TEMP"] = str(adb_tmp)
+        return env
 
     def _find_window_rect(self, title: str) -> tuple[int, int, int, int] | None:
         try:
@@ -84,6 +104,7 @@ class ScrcpyCapture(CaptureSource):
         self._enable_dpi_awareness()
         if not self.config.attach_existing:
             scrcpy_bin = self._resolve_binary("scrcpy", self.config.scrcpy_path)
+            sub_env = self._adb_env(scrcpy_bin)
             cmd = [scrcpy_bin, "--window-title", self.config.window_title, "--no-audio"]
 
             if self.config.mode == "wifi":
@@ -98,6 +119,7 @@ class ScrcpyCapture(CaptureSource):
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    env=sub_env,
                 )
                 combined = (res.stdout + " " + res.stderr).lower()
                 if res.returncode != 0 or any(
@@ -106,7 +128,7 @@ class ScrcpyCapture(CaptureSource):
                     raise CaptureError(f"Failed to connect via ADB WiFi to {addr}: {res.stdout or res.stderr}")
                 cmd.extend(["-s", addr])
 
-            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=sub_env)
 
             deadline = time.monotonic() + self.config.startup_timeout_sec
             while time.monotonic() < deadline:
