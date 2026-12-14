@@ -89,8 +89,43 @@ def test_pipeline_clears_recommendation_on_opponent_turn_and_overlay_resets_labe
     assert "A" not in win.best_move_label.text()
     assert "--" in win.win_rate_label.text()
     assert "--" in win.bid_label.text()
-    assert hasattr(win, "resync_btn")
+    assert not hasattr(win, "resync_btn")
     win.close()
+    app.processEvents()
+
+
+def test_overlay_button_states_and_connection_history_persistence(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from doudizhu_copilot.ui.overlay import PySide6OverlayWindow
+
+    app = QApplication.instance() or QApplication([])
+    hist_file = tmp_path / "history.json"
+    win = PySide6OverlayWindow(on_start=lambda m, t: True, on_stop=lambda: None, history_path=hist_file)
+
+    # Initial idle state: Start enabled, Stop disabled
+    assert win.start_btn.isEnabled() is True
+    assert win.stop_btn.isEnabled() is False
+
+    # Select WiFi + enter address + Start -> Start disabled, Stop enabled, history saved
+    win.source_combo.setCurrentIndex(1)
+    win.source_input.setCurrentText("10.200.1.231:39013")
+    win._handle_start()
+    assert win.start_btn.isEnabled() is False
+    assert win.stop_btn.isEnabled() is True
+    assert hist_file.exists()
+
+    # Stop -> Start re-enabled, Stop disabled
+    win._handle_stop()
+    assert win.start_btn.isEnabled() is True
+    assert win.stop_btn.isEnabled() is False
+    win.close()
+
+    # New window restores last mode and history entry automatically
+    win2 = PySide6OverlayWindow(history_path=hist_file)
+    assert win2.source_combo.currentIndex() == 1
+    assert win2.source_input.currentText() == "10.200.1.231:39013"
+    win2.close()
     app.processEvents()
 
 

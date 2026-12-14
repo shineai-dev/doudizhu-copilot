@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import json
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -12,9 +13,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
-    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
@@ -31,7 +30,6 @@ from doudizhu_copilot.models import (
     GameState,
     MoveRecommendation,
     Rank,
-    Role,
     Seat,
 )
 from doudizhu_copilot.recognition.layout import LayoutConfig
@@ -45,26 +43,59 @@ def format_cards(cards: Sequence[Rank]) -> str:
     return "-".join(labels.get(c, c.value) for c in cards)
 
 
+class ConnectionHistoryStore:
+    """Persists recent connection targets and last selected mode for quick reconnect."""
+
+    def __init__(self, path: str | Path = "config/history.json", max_items: int = 10) -> None:
+        self.path = Path(path)
+        self.max_items = max(1, int(max_items))
+
+    def load(self) -> tuple[str, list[str]]:
+        if not self.path.exists():
+            return "usb", []
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            mode = str(data.get("last_mode", "usb"))
+            if mode not in ("usb", "wifi", "video"):
+                mode = "usb"
+            items = [str(x) for x in data.get("targets", []) if str(x).strip()]
+            return mode, items[: self.max_items]
+        except Exception:
+            return "usb", []
+
+    def record(self, mode: str, target: str) -> list[str]:
+        _, existing = self.load()
+        cleaned = target.strip()
+        if cleaned:
+            existing = [cleaned] + [x for x in existing if x != cleaned]
+            existing = existing[: self.max_items]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"last_mode": mode, "targets": existing}
+        self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return existing
+
+
 class PySide6OverlayWindow(QWidget):
     """Always-on-top compact side panel showing card counter, seat status, and AI advice."""
 
     state_signal = Signal(object, object, object, object, object)
     error_signal = Signal(str)
+    stopped_signal = Signal()
 
     def __init__(
         self,
-        on_start: Callable[[str, str], None] | None = None,
+        on_start: Callable[[str, str], bool | None] | None = None,
         on_stop: Callable[[], None] | None = None,
         on_reset: Callable[[], None] | None = None,
-        on_resync: Callable[[list[Rank]], None] | None = None,
         layout_config: LayoutConfig | None = None,
+        history_path: str | Path = "config/history.json",
     ) -> None:
         super().__init__()
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_reset = on_reset
-        self._on_resync = on_resync
         self._layout_config = layout_config or LayoutConfig.default_happy_doudizhu()
+        self._history_store = ConnectionHistoryStore(history_path)
 
         self.setWindowTitle("doudizhu-copilot")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
@@ -79,33 +110,37 @@ class PySide6OverlayWindow(QWidget):
         row1 = QHBoxLayout()
         self.source_combo = QComboBox()
         self.source_combo.addItems(["USB 投屏 (scrcpy)", "WiFi 投屏 (ADB)", "本地录屏 (MP4)"])
-        self.source_input = QLineEdit()
-        self.source_input.setPlaceholderText("WiFi IP:5555 或 MP4 路径")
+        self.source_input = QComboBox()
+        self.source_input.setEditable(True)
+        self.source_input.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.source_input.lineEdit().setPlaceholderText("WiFi IP:端口 或 MP4 路径（可下拉选历史）")
+        self.source_input.setMinimumWidth(190)
         self.browse_btn = QPushButton("选择文件")
         self.browse_btn.clicked.connect(self._browse_video)
         row1.addWidget(self.source_combo)
-        row1.addWidget(self.source_input)
+        row1.addWidget(self.source_input, 1)
         row1.addWidget(self.browse_btn)
 
         row2 = QHBoxLayout()
         self.start_btn = QPushButton("开始分析")
         self.stop_btn = QPushButton("停止")
         self.reset_btn = QPushButton("新局重置")
-        self.resync_btn = QPushButton("重同步手牌")
         self.debug_checkbox = QCheckBox("调试视图")
         self.start_btn.clicked.connect(self._handle_start)
         self.stop_btn.clicked.connect(self._handle_stop)
         self.reset_btn.clicked.connect(self._handle_reset)
-        self.resync_btn.clicked.connect(self._handle_resync)
         row2.addWidget(self.start_btn)
         row2.addWidget(self.stop_btn)
         row2.addWidget(self.reset_btn)
-        row2.addWidget(self.resync_btn)
         row2.addWidget(self.debug_checkbox)
 
         ctrl_layout.addLayout(row1)
         ctrl_layout.addLayout(row2)
         root.addWidget(ctrl_box)
+
+        # Restore saved connection history
+        self._load_history()
+        self.set_running(False)
 
         # 2. Card Counter Grid
         counter_box = QGroupBox("记牌器（未知剩余牌）")
@@ -167,45 +202,68 @@ class PySide6OverlayWindow(QWidget):
 
         self.state_signal.connect(self.apply_state_update)
         self.error_signal.connect(self._show_error)
+        self.stopped_signal.connect(self._on_pipeline_stopped)
+
+    def _load_history(self) -> None:
+        mode, items = self._history_store.load()
+        mode_idx = {"usb": 0, "wifi": 1, "video": 2}.get(mode, 0)
+        self.source_combo.setCurrentIndex(mode_idx)
+        self.source_input.clear()
+        self.source_input.addItems(items)
+        if items:
+            self.source_input.setCurrentIndex(0)
+        else:
+            self.source_input.setCurrentText("")
+
+    def _refresh_history_items(self, items: list[str], current_text: str) -> None:
+        self.source_input.blockSignals(True)
+        self.source_input.clear()
+        self.source_input.addItems(items)
+        self.source_input.setCurrentText(current_text)
+        self.source_input.blockSignals(False)
+
+    def set_running(self, running: bool) -> None:
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+        self.source_combo.setEnabled(not running)
+        self.source_input.setEnabled(not running)
+        self.browse_btn.setEnabled(not running)
 
     def _browse_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择对局录屏", "samples", "Video Files (*.mp4 *.mov *.avi)")
         if path:
             self.source_combo.setCurrentIndex(2)
-            self.source_input.setText(path)
+            self.source_input.setCurrentText(path)
 
     def _handle_start(self) -> None:
         idx = self.source_combo.currentIndex()
         mode = ("usb", "wifi", "video")[idx]
+        target = self.source_input.currentText().strip()
         if self._on_start:
-            self._on_start(mode, self.source_input.text().strip())
+            started = self._on_start(mode, target)
+            if started is False:
+                self.set_running(False)
+                return
+        items = self._history_store.record(mode, target)
+        self._refresh_history_items(items, target)
+        self.set_running(True)
 
     def _handle_stop(self) -> None:
         if self._on_stop:
             self._on_stop()
+        self.set_running(False)
+        self.status_msg_label.setText("已停止")
+        self.status_msg_label.setStyleSheet("color: #666;")
 
     def _handle_reset(self) -> None:
         if self._on_reset:
             self._on_reset()
 
-    def _handle_resync(self) -> None:
-        if not self._on_resync:
-            return
-        text, ok = QInputDialog.getText(
-            self,
-            "重同步手牌",
-            "输入当前手牌（空格分隔，如: R B 2 A K Q J 10 9 8 7 6 5 4 3）:",
-        )
-        if not ok or not text.strip():
-            return
-        try:
-            ranks = [Rank.from_str(tok) for tok in text.strip().split()]
-        except ValueError as exc:
-            self._show_error(str(exc))
-            return
-        self._on_resync(ranks)
+    def _on_pipeline_stopped(self) -> None:
+        self.set_running(False)
 
     def _show_error(self, message: str) -> None:
+        self.set_running(False)
         self.status_msg_label.setText(f"错误: {message}")
         self.status_msg_label.setStyleSheet("color: #c62828;")
 
@@ -256,7 +314,6 @@ class PySide6OverlayWindow(QWidget):
             self.best_move_label.setText("▶ 推荐: 等待对局开始...")
             self.alternatives_label.setText("备选: --")
 
-        # Update Play History log
         if state.play_history:
             seat_names = {Seat.SELF: "我", Seat.RIGHT: "下家", Seat.LEFT: "上家"}
             lines = []
@@ -300,3 +357,6 @@ class QtObserverBridge(AssistantObserver):
 
     def on_error(self, message: str) -> None:
         self._window.error_signal.emit(message)
+
+    def on_stopped(self) -> None:
+        self._window.stopped_signal.emit()

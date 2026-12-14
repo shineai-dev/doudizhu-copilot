@@ -132,6 +132,7 @@ class CopilotPipeline:
                 self.observer.on_error(str(exc))
             finally:
                 self.capture.stop()
+                self.observer.on_stopped()
 
         self._thread = threading.Thread(target=_loop, name="copilot-pipeline", daemon=True)
         self._thread.start()

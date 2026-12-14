@@ -57,3 +57,6 @@ class AssistantObserver(ABC):
 
     def on_error(self, message: str) -> None:
         """Optional hook for surfacing runtime errors to the UI."""
+
+    def on_stopped(self) -> None:
+        """Optional hook called when the background pipeline loop exits."""
