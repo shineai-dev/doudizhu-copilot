@@ -305,6 +305,52 @@ class GameStateTracker:
                 and obs.active_seat != cur.active_seat
             ):
                 self._state = self._commit_turn_transition(cur.active_seat, obs.active_seat, obs)
+            elif obs.active_seat == Seat.SELF and cur.active_seat == Seat.SELF:
+                # Fallback if opponent turns completed faster than debounce (SELF -> RIGHT -> LEFT -> SELF):
+                # sync shrunken hand and any newly visible opponent target move so AI re-recommends.
+                new_hand = cur.my_hand
+                counts = dict(cur.hand_counts)
+                history = list(cur.play_history)
+                changed = False
+
+                if obs.my_hand and len(obs.my_hand) < sum(cur.my_hand.values()):
+                    obs_hand = Counter(obs.my_hand)
+                    diff = cur.my_hand - obs_hand
+                    if diff and sum(diff.values()) == sum(cur.my_hand.values()) - len(obs.my_hand):
+                        played_self = tuple(sorted(diff.elements(), key=lambda r: r.douzero_id()))
+                        history.append(PlayRecord(seat=Seat.SELF, cards=played_self))
+                        new_hand = obs_hand
+                        counts[Seat.SELF] = len(obs.my_hand)
+                        changed = True
+
+                # Check opponent plays visible on table (RIGHT then LEFT)
+                for opp in (Seat.RIGHT, Seat.LEFT):
+                    opp_cards = tuple(sorted(obs.played_cards.get(opp, ()), key=lambda r: r.douzero_id()))
+                    opp_pass = bool(obs.pass_flags.get(opp, False))
+                    if opp_cards and not opp_pass:
+                        already_recorded = cur.last_move is not None and cur.last_move.seat == opp and cur.last_move.cards == opp_cards
+                        if not already_recorded:
+                            history.append(PlayRecord(seat=opp, cards=opp_cards))
+                            counts[opp] = max(0, counts.get(opp, 0) - len(opp_cards))
+                            changed = True
+
+                if changed:
+                    last_move = self._compute_last_move(history)
+                    # If both opponents passed after our play, table is free for SELF
+                    if obs.pass_flags.get(Seat.RIGHT) and obs.pass_flags.get(Seat.LEFT):
+                        last_move = None
+                    self._state = GameState(
+                        phase=cur.phase,
+                        landlord_seat=cur.landlord_seat,
+                        my_role=cur.my_role,
+                        my_hand=new_hand,
+                        remaining_cards=self._compute_remaining(new_hand, history),
+                        hand_counts=counts,
+                        bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
+                        play_history=tuple(history),
+                        last_move=last_move,
+                        active_seat=Seat.SELF,
+                    )
             elif obs.active_seat is None and cur.active_seat is not None:
                 # Winning play: turn clock vanishes when active player empties their hand
                 final_played = tuple(sorted(obs.played_cards.get(cur.active_seat, ()), key=lambda r: r.douzero_id()))

@@ -311,3 +311,39 @@ def test_tracker_infers_landlord_from_20_cards_or_first_active_seat_without_badg
     assert s2.phase == GamePhase.PLAYING
     assert s2.landlord_seat == Seat.RIGHT
     assert s2.my_role == Role.LANDLORD_UP
+
+
+def test_tracker_resyncs_self_turn_when_opponent_turns_missed():
+    tracker = GameStateTracker(debounce_frames=2)
+    hand = list(_hand_20())
+    _feed(
+        tracker,
+        FrameObservation(
+            my_hand=tuple(hand),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            landlord_seat=Seat.SELF,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    # Simulate SELF played [4], RIGHT passed, LEFT played [Q], and clock is already back on SELF
+    hand.remove(Rank.FOUR)
+    s = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=tuple(hand),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.Q,)},
+            pass_flags={Seat.SELF: False, Seat.RIGHT: True, Seat.LEFT: False},
+            landlord_seat=Seat.SELF,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+        times=2,
+    )
+    assert sum(s.my_hand.values()) == 19
+    assert s.last_move is not None
+    assert s.last_move.seat == Seat.LEFT
+    assert s.last_move.cards == (Rank.Q,)
+    assert len(s.play_history) >= 2

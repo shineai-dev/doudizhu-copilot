@@ -157,6 +157,7 @@ class OpenCVTemplateRecognizer(CardRecognizer):
         roi_key: str,
         icon_name: str,
         debug_boxes: list[DebugBox] | None = None,
+        scales: tuple[float, ...] = (1.0,),
     ) -> float:
         tpl = self._icon_templates.get(icon_name)
         if tpl is None:
@@ -165,23 +166,36 @@ class OpenCVTemplateRecognizer(CardRecognizer):
         if cropped is None:
             return 0.0
         roi_img, (ox, oy, rw, rh) = cropped
-        th, tw = tpl.shape[:2]
-        if th > rh or tw > rw:
-            return 0.0
-        res = cv2.matchTemplate(roi_img, tpl, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        score = float(max_val)
+        best_score = 0.0
+        best_box: tuple[int, int, int, int] | None = None
+        for scale in scales:
+            if scale == 1.0:
+                cur_tpl = tpl
+            else:
+                nw = max(6, int(round(tpl.shape[1] * scale)))
+                nh = max(6, int(round(tpl.shape[0] * scale)))
+                cur_tpl = cv2.resize(tpl, (nw, nh), interpolation=cv2.INTER_AREA)
+            th, tw = cur_tpl.shape[:2]
+            if th > rh or tw > rw:
+                continue
+            res = cv2.matchTemplate(roi_img, cur_tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            val = float(max_val)
+            if val > best_score:
+                best_score = val
+                best_box = (ox + max_loc[0], oy + max_loc[1], tw, th)
+
         threshold = self.layout.thresholds.get("icon", 0.80)
-        if debug_boxes is not None and score >= threshold:
+        if debug_boxes is not None and best_box is not None and best_score >= threshold:
             debug_boxes.append(
                 DebugBox(
                     label=f"{roi_key}:{icon_name}",
-                    rect_px=(ox + max_loc[0], oy + max_loc[1], tw, th),
-                    score=score,
+                    rect_px=best_box,
+                    score=best_score,
                     color_bgr=(0, 200, 255),
                 )
             )
-        return score
+        return best_score
 
     def recognize(self, frame: Frame) -> FrameObservation:
         img = frame.image
@@ -211,12 +225,16 @@ class OpenCVTemplateRecognizer(CardRecognizer):
         }
 
         clock_scores = {
-            Seat.SELF: self._match_icon_score(img, "clock_self", "clock", debug_boxes),
-            Seat.RIGHT: self._match_icon_score(img, "clock_right", "clock", debug_boxes),
-            Seat.LEFT: self._match_icon_score(img, "clock_left", "clock", debug_boxes),
+            Seat.SELF: self._match_icon_score(img, "clock_self", "clock", debug_boxes, scales=(0.88, 1.0)),
+            Seat.RIGHT: self._match_icon_score(img, "clock_right", "clock", debug_boxes, scales=(0.78, 0.88, 1.0)),
+            Seat.LEFT: self._match_icon_score(img, "clock_left", "clock", debug_boxes, scales=(0.78, 0.88, 1.0)),
         }
         best_clock_seat, best_clock_score = max(clock_scores.items(), key=lambda kv: kv[1])
         active_seat = best_clock_seat if best_clock_score >= icon_thr else None
+        # Fallback: when "出牌" button is visible, it is definitively SELF's turn even if clock shifted
+        has_play_btn = self._match_icon_score(img, "btn_play", "btn_play", debug_boxes) >= icon_thr
+        if active_seat is None and has_play_btn:
+            active_seat = Seat.SELF
 
         landlord_scores = {
             Seat.SELF: self._match_icon_score(img, "landlord_self", "landlord", debug_boxes),
@@ -229,7 +247,7 @@ class OpenCVTemplateRecognizer(CardRecognizer):
         has_game_over = self._match_icon_score(img, "game_over", "game_over", debug_boxes) >= icon_thr
         has_bid = self._match_icon_score(img, "btn_bid", "btn_bid", debug_boxes) >= icon_thr
         has_double = self._match_icon_score(img, "btn_double", "btn_double", debug_boxes) >= icon_thr
-        has_play = self._match_icon_score(img, "btn_play", "btn_play", debug_boxes) >= icon_thr
+        has_play = has_play_btn
 
         if has_game_over:
             phase_hint = GamePhase.GAME_OVER
