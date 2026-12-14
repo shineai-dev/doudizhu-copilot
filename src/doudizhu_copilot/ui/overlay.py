@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -143,7 +144,17 @@ class PySide6OverlayWindow(QWidget):
         ai_layout.addWidget(self.bid_label)
         root.addWidget(ai_box)
 
-        # 5. Optional Debug Preview & Status Message
+        # 5. Play History (for live tracking & debugging)
+        history_box = QGroupBox("出牌历史（本局记录）")
+        history_layout = QVBoxLayout(history_box)
+        self.history_view = QPlainTextEdit()
+        self.history_view.setReadOnly(True)
+        self.history_view.setMaximumHeight(140)
+        self.history_view.setPlaceholderText("暂无出牌记录...")
+        history_layout.addWidget(self.history_view)
+        root.addWidget(history_box)
+
+        # 6. Optional Debug Preview & Status Message
         self.debug_preview = QLabel()
         self.debug_preview.setVisible(False)
         self.debug_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -244,6 +255,22 @@ class PySide6OverlayWindow(QWidget):
             self.win_rate_label.setText("预估胜率: --")
             self.best_move_label.setText("▶ 推荐: 等待对局开始...")
             self.alternatives_label.setText("备选: --")
+
+        # Update Play History log
+        if state.play_history:
+            seat_names = {Seat.SELF: "我", Seat.RIGHT: "下家", Seat.LEFT: "上家"}
+            lines = []
+            for idx, rec in enumerate(state.play_history, start=1):
+                role_tag = "(地主)" if state.landlord_seat == rec.seat else ""
+                lines.append(f"#{idx:<2d} {seat_names[rec.seat]}{role_tag}: {format_cards(rec.cards)}")
+            text = "\n".join(lines)
+            if self.history_view.toPlainText() != text:
+                self.history_view.setPlainText(text)
+                bar = self.history_view.verticalScrollBar()
+                bar.setValue(bar.maximum())
+        else:
+            if self.history_view.toPlainText():
+                self.history_view.clear()
 
         if self.debug_checkbox.isChecked() and frame is not None:
             boxes = observation.debug_boxes if observation else ()

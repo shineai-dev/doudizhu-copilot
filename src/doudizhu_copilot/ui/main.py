@@ -63,7 +63,7 @@ def run_copilot(argv: list[str] | None = None) -> int:
             capture = ScrcpyCapture(ScrcpyConnectionConfig(mode="usb", target_size=layout.reference_size))
 
         recognizer = OpenCVTemplateRecognizer(layout=layout, templates_dir=args.templates)
-        tracker = GameStateTracker(debounce_frames=3)
+        tracker = GameStateTracker(debounce_frames=2)
         strategy = DouZeroStrategy(weights_dir=args.weights, top_k=3, device="cpu")
         pipeline = CopilotPipeline(
             capture=capture,

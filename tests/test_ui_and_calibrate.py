@@ -92,3 +92,34 @@ def test_pipeline_clears_recommendation_on_opponent_turn_and_overlay_resets_labe
     assert hasattr(win, "resync_btn")
     win.close()
     app.processEvents()
+
+
+def test_overlay_renders_play_history_and_clears_on_reset():
+    import os
+    from doudizhu_copilot.models import PlayRecord
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from doudizhu_copilot.ui.overlay import PySide6OverlayWindow
+
+    app = QApplication.instance() or QApplication([])
+    win = PySide6OverlayWindow()
+    state = GameState(
+        phase=GamePhase.PLAYING,
+        landlord_seat=Seat.SELF,
+        play_history=(
+            PlayRecord(seat=Seat.SELF, cards=(Rank.FIVE, Rank.SIX, Rank.SEVEN, Rank.EIGHT, Rank.NINE)),
+            PlayRecord(seat=Seat.RIGHT, cards=()),
+            PlayRecord(seat=Seat.LEFT, cards=(Rank.A, Rank.A)),
+        ),
+    )
+    win.apply_state_update(state, None, None)
+    txt = win.history_view.toPlainText()
+    assert "#1" in txt and "我(地主): 5-6-7-8-9" in txt
+    assert "#2" in txt and "下家: 不出" in txt
+    assert "#3" in txt and "上家: A-A" in txt
+
+    win.apply_state_update(GameState(phase=GamePhase.IDLE), None, None)
+    assert win.history_view.toPlainText() == ""
+    win.close()
+    app.processEvents()

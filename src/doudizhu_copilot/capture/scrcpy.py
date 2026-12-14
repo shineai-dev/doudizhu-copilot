@@ -30,7 +30,7 @@ class ScrcpyConnectionConfig:
     wifi_address: str | None = None
     window_title: str = "doudizhu-copilot-scrcpy"
     target_size: tuple[int, int] = (1280, 720)
-    sample_fps: float = 8.0
+    sample_fps: float = 15.0
     scrcpy_path: str | None = None
     adb_path: str | None = None
     startup_timeout_sec: float = 8.0
