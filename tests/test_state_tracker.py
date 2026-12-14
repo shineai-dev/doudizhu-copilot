@@ -285,3 +285,60 @@ def test_manual_reset_and_resync_hand():
     assert s_reset.phase == GamePhase.IDLE
     assert s_reset.remaining_cards == Counter(FULL_DECK)
     assert len(s_reset.play_history) == 0
+
+
+def test_turn0_left_landlord_inferred_from_table_cards_even_without_badge():
+    tracker = GameStateTracker(debounce_frames=2)
+    # SELF has 17 cards, LEFT played [6, 6], landlord badge missed (None), turn already on SELF
+    s = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=_hand_17(),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.SIX, Rank.SIX)},
+            landlord_seat=None,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    assert s.landlord_seat == Seat.LEFT
+    assert s.my_role == Role.LANDLORD_DOWN
+    assert len(s.play_history) == 1
+    assert s.play_history[0].seat == Seat.LEFT
+    assert s.play_history[0].cards == (Rank.SIX, Rank.SIX)
+    assert s.last_move is not None and s.last_move.cards == (Rank.SIX, Rank.SIX)
+
+
+def test_fast_double_pass_commits_self_play_even_without_leaving_self_turn():
+    tracker = GameStateTracker(debounce_frames=2)
+    hand = list(_hand_20())
+    _feed(
+        tracker,
+        FrameObservation(
+            my_hand=tuple(hand),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            landlord_seat=Seat.SELF,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    # SELF plays [5, 5, 6, 6, 7, 7], both opponents auto-pass so fast active_seat stays SELF
+    for r in (Rank.FIVE, Rank.FIVE, Rank.SIX, Rank.SIX, Rank.SEVEN, Rank.SEVEN):
+        hand.remove(r)
+    s = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=tuple(hand),
+            bottom_cards=(Rank.EIGHT, Rank.SEVEN, Rank.SEVEN),
+            pass_flags={Seat.SELF: False, Seat.RIGHT: True, Seat.LEFT: True},
+            landlord_seat=Seat.SELF,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    assert len(s.play_history) == 3
+    assert s.play_history[0].seat == Seat.SELF
+    assert s.play_history[0].cards == (Rank.FIVE, Rank.FIVE, Rank.SIX, Rank.SIX, Rank.SEVEN, Rank.SEVEN)
+    assert s.play_history[1].is_pass and s.play_history[2].is_pass
+    assert s.last_move is None
+    assert sum(s.my_hand.values()) == 14

@@ -160,7 +160,16 @@ class GameStateTracker:
             ll = obs.landlord_seat
 
         if self._last_self_turn_hand is None:
-            # First time SELF's turn arrives in this round
+            # First time SELF's turn arrives in this round:
+            # If landlord wasn't detected yet (or wrongly assumed SELF on 17 cards), infer from table cards!
+            has_right_table = bool(obs.played_cards.get(Seat.RIGHT)) or bool(obs.pass_flags.get(Seat.RIGHT))
+            has_left_table = bool(obs.played_cards.get(Seat.LEFT)) or bool(obs.pass_flags.get(Seat.LEFT))
+            if sum(cur_hand.values()) <= 17 and (ll is None or ll == Seat.SELF):
+                if has_right_table:
+                    ll = Seat.RIGHT
+                elif has_left_table:
+                    ll = Seat.LEFT
+
             if ll == Seat.RIGHT:
                 history.append(self._make_opponent_record(Seat.RIGHT, obs, history))
                 history.append(self._make_opponent_record(Seat.LEFT, obs, history))
@@ -393,6 +402,20 @@ class GameStateTracker:
             if obs.active_seat == Seat.SELF and not self._on_self_turn:
                 self._state = self._commit_self_turn_snapshot(cur, obs)
                 return self._state
+
+            # Fast double-pass case: SELF played and both opponents auto-passed so fast
+            # that active_seat stayed SELF — detect strict hand shrink and commit once!
+            if (
+                obs.active_seat == Seat.SELF
+                and self._on_self_turn
+                and self._last_self_turn_hand is not None
+                and obs.my_hand
+                and len(obs.my_hand) < sum(self._last_self_turn_hand.values())
+            ):
+                obs_counter = Counter(obs.my_hand)
+                if not (obs_counter - self._last_self_turn_hand):
+                    self._state = self._commit_self_turn_snapshot(cur, obs)
+                    return self._state
 
             # While waiting on opponents (not SELF's turn), just reflect active_seat without duplicating history
             if obs.active_seat != cur.active_seat:
