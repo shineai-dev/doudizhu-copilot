@@ -197,6 +197,20 @@ class OpenCVTemplateRecognizer(CardRecognizer):
             )
         return best_score
 
+    def _has_skin_invariant_clock(self, image: np.ndarray, roi_key: str) -> tuple[bool, float]:
+        """Detect any custom-skinned countdown clock against empty table felt."""
+        cropped = self._crop_roi(image, roi_key)
+        if cropped is None:
+            return False, 0.0
+        roi_img, _ = cropped
+        gray = cv2.cvtColor(roi_img, cv2.COLOR_BGR2GRAY)
+        std_val = float(gray.std())
+        if std_val < 22.0:
+            return False, 0.0
+        edges = cv2.Canny(gray, 60, 150)
+        edge_ratio = float((edges > 0).mean())
+        return edge_ratio >= 0.04, edge_ratio
+
     def recognize(self, frame: Frame) -> FrameObservation:
         img = frame.image
         debug_boxes: list[DebugBox] = []
@@ -231,10 +245,20 @@ class OpenCVTemplateRecognizer(CardRecognizer):
         }
         best_clock_seat, best_clock_score = max(clock_scores.items(), key=lambda kv: kv[1])
         active_seat = best_clock_seat if best_clock_score >= icon_thr else None
-        # Fallback: when "出牌" button is visible, it is definitively SELF's turn even if clock shifted
+        # Fallback 1: when "出牌" button is visible, it is definitively SELF's turn (immune to custom clock skins)
         has_play_btn = self._match_icon_score(img, "btn_play", "btn_play", debug_boxes) >= icon_thr
-        if active_seat is None and has_play_btn:
+        if has_play_btn:
             active_seat = Seat.SELF
+        elif active_seat is None:
+            # Fallback 2: skin-invariant clock detection for RIGHT/LEFT when their play/pass area is clear
+            best_opp: tuple[Seat | None, float] = (None, 0.0)
+            for opp, roi_key in ((Seat.RIGHT, "clock_right"), (Seat.LEFT, "clock_left")):
+                if played_cards[opp] or pass_flags[opp]:
+                    continue
+                present, score = self._has_skin_invariant_clock(img, roi_key)
+                if present and score > best_opp[1]:
+                    best_opp = (opp, score)
+            active_seat = best_opp[0]
 
         landlord_scores = {
             Seat.SELF: self._match_icon_score(img, "landlord_self", "landlord", debug_boxes),

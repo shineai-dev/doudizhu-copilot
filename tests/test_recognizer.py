@@ -159,3 +159,21 @@ def test_recognizer_multirow_sort_tolerates_1px_jitter_and_game_over(tmp_path: P
 
     assert list(obs.played_cards[Seat.LEFT]) == [Rank.EIGHT, Rank.NINE]
     assert obs.ui_phase_hint == GamePhase.GAME_OVER
+
+
+def test_recognizer_detects_custom_skin_opponent_clock_without_matching_template(tmp_path: Path):
+    templates_dir = tmp_path / "templates"
+    for sub in ("hand", "played", "bottom", "icons"):
+        (templates_dir / sub).mkdir(parents=True)
+
+    # No clock.png template at all — simulate opponent using a custom purple clock skin
+    layout = LayoutConfig.default_happy_doudizhu()
+    canvas = np.full((720, 1280, 3), (150, 90, 50), dtype=np.uint8)  # calm table felt
+    rx, ry, _, _ = layout.rois["clock_right"].to_pixels(1280, 720)
+    # Draw a custom purple polygon/digits clock inside clock_right
+    cv2.rectangle(canvas, (rx + 15, ry + 15), (rx + 75, ry + 70), (200, 40, 220), -1)
+    cv2.putText(canvas, "18", (rx + 22, ry + 54), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+
+    recognizer = OpenCVTemplateRecognizer(layout=layout, templates_dir=templates_dir)
+    obs = recognizer.recognize(Frame(image=canvas, timestamp=4.0, source_size=(1280, 720)))
+    assert obs.active_seat == Seat.RIGHT
