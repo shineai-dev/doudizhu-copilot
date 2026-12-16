@@ -13,7 +13,7 @@ from doudizhu_copilot.models import (
     Role,
     Seat,
 )
-from doudizhu_copilot.rules import can_beat
+from doudizhu_copilot.rules import can_beat, classify_move
 
 
 def _seat_to_role(landlord_seat: Seat | None) -> Role | None:
@@ -43,12 +43,16 @@ def _obs_signature(obs: FrameObservation) -> tuple:
 
 
 class GameStateTracker:
-    """Debounced Self-Turn Snapshot state machine and independent 54-card counter.
+    """Debounced state machine and independent 54-card counter.
 
-    Because Happy Dou Dizhu keeps both opponents' latest played cards / '不出'
-    visible on the table when it becomes SELF's turn, committing the previous
-    round snapshot once on each `is_my_turn` (False -> True) rising edge avoids
-    opponent-clock-skin noise, missed fast plays, and play-history ping-ponging.
+    Combines:
+    1. Live per-opponent play commit (with anti-duplicate table tracking) so
+       ANY unbeatable opponent move (Rocket, Bomb, high pair/straight/triple)
+       that triggers an automatic "要不起" pass for SELF is still captured
+       immediately before the opponent's next lead overwrites it.
+    2. Self-Turn Snapshot commit on `is_my_turn` rising edges (with exact
+       `prev_my_hand - cur_my_hand` diffing) so normal turns and fast passes
+       stay chronologically exact with zero ping-ponging.
     """
 
     def __init__(self, debounce_frames: int = 2) -> None:
@@ -56,13 +60,18 @@ class GameStateTracker:
         self._last_sig: tuple | None = None
         self._sig_streak: int = 0
         self._state: GameState = GameState()
+        self._reset_round_tracking()
+
+    def _reset_round_tracking(self) -> None:
         self._on_self_turn: bool = False
         self._not_self_streak: int = 0
         self._last_self_turn_hand: Counter[Rank] | None = None
         self._last_self_turn_table: tuple | None = None
+        self._self_action_committed: bool = False
         self._rocket_committed: bool = False
-        self._rocket_seat: Seat | None = None
-        self._rocket_streak: int = 0
+        self._opp_committed: dict[Seat, tuple[Rank, ...]] = {Seat.RIGHT: (), Seat.LEFT: ()}
+        self._opp_candidate: dict[Seat, tuple[Rank, ...]] = {Seat.RIGHT: (), Seat.LEFT: ()}
+        self._opp_streak: dict[Seat, int] = {Seat.RIGHT: 0, Seat.LEFT: 0}
 
     @staticmethod
     def _opponent_table_sig(obs: FrameObservation) -> tuple:
@@ -81,13 +90,7 @@ class GameStateTracker:
         self._last_sig = None
         self._sig_streak = 0
         self._state = GameState()
-        self._on_self_turn = False
-        self._not_self_streak = 0
-        self._last_self_turn_hand = None
-        self._last_self_turn_table = None
-        self._rocket_committed = False
-        self._rocket_seat = None
-        self._rocket_streak = 0
+        self._reset_round_tracking()
         return self._state
 
     def _compute_hand_counts(
@@ -148,6 +151,17 @@ class GameStateTracker:
                 return rec
         return None
 
+    def _fill_passes_until(self, history: list[PlayRecord], target_seat: Seat) -> None:
+        """Append intermediate PASS records from last actor up to (but not including) target_seat."""
+        if not history:
+            return
+        cursor = history[-1].seat.next_counterclockwise()
+        steps = 0
+        while cursor != target_seat and steps < 3:
+            history.append(PlayRecord(seat=cursor, cards=()))
+            cursor = cursor.next_counterclockwise()
+            steps += 1
+
     def _make_opponent_record(
         self,
         seat: Seat,
@@ -170,8 +184,70 @@ class GameStateTracker:
             return PlayRecord(seat=seat, cards=())
         return PlayRecord(seat=seat, cards=played)
 
+    def _commit_live_opponent_play(self, opp: Seat, visible: tuple[Rank, ...], obs: FrameObservation) -> GameState | None:
+        """Immediately commit an opponent's stabilized play while SELF is not on turn."""
+        cur = self._state
+        history = list(cur.play_history)
+        cur_hand = cur.my_hand
+
+        # If SELF just acted before this opponent played, commit SELF's move first
+        if self._last_self_turn_hand is not None and not self._self_action_committed:
+            obs_hand = Counter(obs.my_hand) if obs.my_hand else Counter(cur.my_hand)
+            prev_len = sum(self._last_self_turn_hand.values())
+            obs_len = sum(obs_hand.values())
+            if obs_len < prev_len and not (obs_hand - self._last_self_turn_hand):
+                diff = self._last_self_turn_hand - obs_hand
+                played_self = tuple(sorted(diff.elements(), key=lambda r: r.douzero_id()))
+                if set(played_self) == {Rank.BLACK_JOKER, Rank.RED_JOKER}:
+                    self._rocket_committed = True
+                self._fill_passes_until(history, Seat.SELF)
+                history.append(PlayRecord(seat=Seat.SELF, cards=played_self))
+                cur_hand = obs_hand
+            else:
+                self._fill_passes_until(history, Seat.SELF)
+                history.append(PlayRecord(seat=Seat.SELF, cards=()))
+            self._self_action_committed = True
+
+        # Fill any intermediate passes (e.g. SELF auto-passed '要不起' + other opponent passed)
+        self._fill_passes_until(history, opp)
+
+        running_last = self._compute_last_move(history)
+        target = (
+            running_last.cards
+            if (running_last is not None and running_last.seat != opp and not running_last.is_pass)
+            else None
+        )
+        if not can_beat(visible, target):
+            return None
+
+        history.append(PlayRecord(seat=opp, cards=visible))
+        self._opp_committed[opp] = visible
+
+        is_rocket = set(visible) == {Rank.BLACK_JOKER, Rank.RED_JOKER}
+        if is_rocket:
+            next1 = opp.next_counterclockwise()
+            next2 = next1.next_counterclockwise()
+            history.append(PlayRecord(seat=next1, cards=()))
+            history.append(PlayRecord(seat=next2, cards=()))
+            self._rocket_committed = True
+
+        counts = self._compute_hand_counts(cur.landlord_seat, cur_hand, history)
+        phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
+        return GameState(
+            phase=phase,
+            landlord_seat=cur.landlord_seat,
+            my_role=cur.my_role,
+            my_hand=cur_hand,
+            remaining_cards=self._compute_remaining(cur_hand, history),
+            hand_counts=counts,
+            bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
+            play_history=tuple(history),
+            last_move=self._compute_last_move(history),
+            active_seat=(opp if is_rocket else obs.active_seat) if phase == GamePhase.PLAYING else None,
+        )
+
     def _commit_self_turn_snapshot(self, cur: GameState, obs: FrameObservation) -> GameState:
-        """Commit previous round actions once on the rising edge of SELF's turn."""
+        """Commit any remaining round actions once on the rising edge of SELF's turn."""
         history = list(cur.play_history)
         cur_hand = Counter(obs.my_hand) if obs.my_hand else Counter(cur.my_hand)
         ll = cur.landlord_seat
@@ -181,8 +257,6 @@ class GameStateTracker:
             ll = obs.landlord_seat
 
         if self._last_self_turn_hand is None:
-            # First time SELF's turn arrives in this round:
-            # If landlord wasn't detected yet (or wrongly assumed SELF on 17 cards), infer from table cards!
             has_right_table = bool(obs.played_cards.get(Seat.RIGHT)) or bool(obs.pass_flags.get(Seat.RIGHT))
             has_left_table = bool(obs.played_cards.get(Seat.LEFT)) or bool(obs.pass_flags.get(Seat.LEFT))
             if sum(cur_hand.values()) <= 17 and (ll is None or ll == Seat.SELF):
@@ -191,32 +265,59 @@ class GameStateTracker:
                 elif has_left_table:
                     ll = Seat.LEFT
 
+            expected_opps: tuple[Seat, ...] = ()
             if ll == Seat.RIGHT:
-                history.append(self._make_opponent_record(Seat.RIGHT, obs, history))
-                history.append(self._make_opponent_record(Seat.LEFT, obs, history))
+                expected_opps = (Seat.RIGHT, Seat.LEFT)
             elif ll == Seat.LEFT:
-                history.append(self._make_opponent_record(Seat.LEFT, obs, history))
-            # If ll == Seat.SELF, SELF leads first -> no opponent moves yet
-        else:
-            # Subsequent SELF turns: commit SELF's previous move (hand diff), then RIGHT, then LEFT
-            prev_len = sum(self._last_self_turn_hand.values())
-            cur_len = sum(cur_hand.values())
-            if cur_len < prev_len:
-                diff = self._last_self_turn_hand - cur_hand
-                played_self = tuple(sorted(diff.elements(), key=lambda r: r.douzero_id()))
-                if set(played_self) == {Rank.BLACK_JOKER, Rank.RED_JOKER}:
-                    self._rocket_committed = True
-                history.append(PlayRecord(seat=Seat.SELF, cards=played_self))
-            else:
-                history.append(PlayRecord(seat=Seat.SELF, cards=()))
+                expected_opps = (Seat.LEFT,)
 
-            history.append(self._make_opponent_record(Seat.RIGHT, obs, history))
-            history.append(self._make_opponent_record(Seat.LEFT, obs, history))
+            for opp in expected_opps:
+                vis = () if obs.pass_flags.get(opp, False) else tuple(
+                    sorted(obs.played_cards.get(opp, ()), key=lambda r: r.douzero_id())
+                )
+                if vis and self._opp_committed[opp] == vis:
+                    continue
+                self._fill_passes_until(history, opp)
+                rec = self._make_opponent_record(opp, obs, history)
+                history.append(rec)
+                self._opp_committed[opp] = rec.cards
+        else:
+            if not self._self_action_committed:
+                prev_len = sum(self._last_self_turn_hand.values())
+                cur_len = sum(cur_hand.values())
+                self._fill_passes_until(history, Seat.SELF)
+                if cur_len < prev_len:
+                    diff = self._last_self_turn_hand - cur_hand
+                    played_self = tuple(sorted(diff.elements(), key=lambda r: r.douzero_id()))
+                    if set(played_self) == {Rank.BLACK_JOKER, Rank.RED_JOKER}:
+                        self._rocket_committed = True
+                    history.append(PlayRecord(seat=Seat.SELF, cards=played_self))
+                else:
+                    history.append(PlayRecord(seat=Seat.SELF, cards=()))
+
+            for opp in (Seat.RIGHT, Seat.LEFT):
+                vis = () if obs.pass_flags.get(opp, False) else tuple(
+                    sorted(obs.played_cards.get(opp, ()), key=lambda r: r.douzero_id())
+                )
+                if vis and self._opp_committed[opp] == vis:
+                    continue
+                # If RIGHT was committed live and then LEFT passed, only append what is missing up to SELF
+                if history and history[-1].seat == opp and vis == ():
+                    continue
+                self._fill_passes_until(history, opp)
+                rec = self._make_opponent_record(opp, obs, history)
+                history.append(rec)
+                self._opp_committed[opp] = rec.cards
+
+        # Ensure history ends right before Seat.SELF if any opponent acted earlier
+        if history and history[-1].seat != Seat.LEFT:
+            self._fill_passes_until(history, Seat.SELF)
 
         self._last_self_turn_hand = Counter(cur_hand)
         self._last_self_turn_table = self._opponent_table_sig(obs)
         self._on_self_turn = True
         self._not_self_streak = 0
+        self._self_action_committed = False
 
         counts = self._compute_hand_counts(ll, cur_hand, history)
         phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
@@ -237,42 +338,8 @@ class GameStateTracker:
             active_seat=Seat.SELF if phase == GamePhase.PLAYING else None,
         )
 
-    def _commit_opponent_rocket(self, opp: Seat, obs: FrameObservation) -> GameState:
-        """Immediately commit an opponent's Rocket + 2 auto-passes before it vanishes."""
-        cur = self._state
-        history = list(cur.play_history)
-        next1 = opp.next_counterclockwise()
-        next2 = next1.next_counterclockwise()
-        history.append(PlayRecord(seat=opp, cards=(Rank.BLACK_JOKER, Rank.RED_JOKER)))
-        history.append(PlayRecord(seat=next1, cards=()))
-        history.append(PlayRecord(seat=next2, cards=()))
-        self._rocket_committed = True
-        self._rocket_seat = None
-        self._rocket_streak = 0
-
-        counts = self._compute_hand_counts(cur.landlord_seat, cur.my_hand, history)
-        phase = GamePhase.GAME_OVER if any(c <= 0 for c in counts.values()) else GamePhase.PLAYING
-        return GameState(
-            phase=phase,
-            landlord_seat=cur.landlord_seat,
-            my_role=cur.my_role,
-            my_hand=cur.my_hand,
-            remaining_cards=self._compute_remaining(cur.my_hand, history),
-            hand_counts=counts,
-            bottom_cards=obs.bottom_cards if len(obs.bottom_cards) == 3 else cur.bottom_cards,
-            play_history=tuple(history),
-            last_move=None,
-            active_seat=opp if phase == GamePhase.PLAYING else None,
-        )
-
     def _initialize_playing_state(self, obs: FrameObservation) -> GameState:
-        self._on_self_turn = False
-        self._not_self_streak = 0
-        self._last_self_turn_hand = None
-        self._last_self_turn_table = None
-        self._rocket_committed = False
-        self._rocket_seat = None
-        self._rocket_streak = 0
+        self._reset_round_tracking()
         my_hand = Counter(obs.my_hand) if obs.my_hand else Counter(self._state.my_hand)
         if sum(my_hand.values()) >= 18:
             ll: Seat | None = Seat.SELF
@@ -300,13 +367,7 @@ class GameStateTracker:
         return base
 
     def _start_bidding_state(self, obs: FrameObservation) -> GameState:
-        self._on_self_turn = False
-        self._not_self_streak = 0
-        self._last_self_turn_hand = None
-        self._last_self_turn_table = None
-        self._rocket_committed = False
-        self._rocket_seat = None
-        self._rocket_streak = 0
+        self._reset_round_tracking()
         my_hand = Counter(obs.my_hand)
         return GameState(
             phase=GamePhase.BIDDING,
@@ -315,9 +376,41 @@ class GameStateTracker:
             hand_counts={Seat.SELF: sum(my_hand.values()), Seat.RIGHT: 17, Seat.LEFT: 17},
         )
 
+    def _update_live_opponent_monitors(self, obs: FrameObservation) -> GameState | None:
+        """Independently track RIGHT & LEFT play areas so auto-passed big moves never vanish."""
+        for opp in (Seat.RIGHT, Seat.LEFT):
+            visible = (
+                ()
+                if obs.pass_flags.get(opp, False)
+                else tuple(sorted(obs.played_cards.get(opp, ()), key=lambda r: r.douzero_id()))
+            )
+            if visible == self._opp_candidate[opp]:
+                self._opp_streak[opp] += 1
+            else:
+                self._opp_candidate[opp] = visible
+                self._opp_streak[opp] = 1
+
+            if self._opp_streak[opp] < self.debounce_frames:
+                continue
+
+            if not visible:
+                self._opp_committed[opp] = ()
+                continue
+
+            if visible == self._opp_committed[opp]:
+                continue
+
+            if obs.active_seat != Seat.SELF and classify_move(visible) is not None:
+                if self._rocket_committed and set(visible) == {Rank.BLACK_JOKER, Rank.RED_JOKER}:
+                    self._opp_committed[opp] = visible
+                    continue
+                updated = self._commit_live_opponent_play(opp, visible, obs)
+                if updated is not None:
+                    self._state = updated
+                    return updated
+        return None
+
     def update(self, obs: FrameObservation) -> GameState:
-        # Track leaving SELF's turn independently of full-frame debounce so
-        # bomb/rocket animations between turns cannot pin _on_self_turn=True.
         was_on_self_turn = self._on_self_turn
         if self._state.phase == GamePhase.PLAYING:
             if obs.active_seat != Seat.SELF:
@@ -327,27 +420,9 @@ class GameStateTracker:
             else:
                 self._not_self_streak = 0
 
-            # Rocket (王炸) auto-passes both other seats immediately without giving SELF a turn;
-            # detect it independently of full-frame debounce so rocket animation never hides it.
-            if not self._rocket_committed:
-                rocket_opp: Seat | None = None
-                for opp in (Seat.RIGHT, Seat.LEFT):
-                    cards_set = set(obs.played_cards.get(opp, ()))
-                    if Rank.BLACK_JOKER in cards_set and Rank.RED_JOKER in cards_set:
-                        rocket_opp = opp
-                        break
-                if rocket_opp is not None:
-                    if rocket_opp == self._rocket_seat:
-                        self._rocket_streak += 1
-                    else:
-                        self._rocket_seat = rocket_opp
-                        self._rocket_streak = 1
-                    if self._rocket_streak >= self.debounce_frames:
-                        self._state = self._commit_opponent_rocket(rocket_opp, obs)
-                        return self._state
-                else:
-                    self._rocket_seat = None
-                    self._rocket_streak = 0
+            live_updated = self._update_live_opponent_monitors(obs)
+            if live_updated is not None:
+                return live_updated
 
         sig = _obs_signature(obs)
         if sig == self._last_sig:
@@ -420,14 +495,7 @@ class GameStateTracker:
                 return self._state
 
             if hint == GamePhase.DOUBLING:
-                # New round entered DOUBLING even if BIDDING (e.g. '抢地主') was missed
-                self._on_self_turn = False
-                self._not_self_streak = 0
-                self._last_self_turn_hand = None
-                self._last_self_turn_table = None
-                self._rocket_committed = False
-                self._rocket_seat = None
-                self._rocket_streak = 0
+                self._reset_round_tracking()
                 ll = Seat.SELF if len(obs.my_hand) >= 18 else obs.landlord_seat
                 my_hand = Counter(obs.my_hand)
                 self._state = GameState(
@@ -516,13 +584,12 @@ class GameStateTracker:
                 )
                 self._state = cur
 
-            # Rising edge of SELF's turn: commit previous round snapshot ONCE!
+            # Rising edge of SELF's turn: commit remaining round snapshot ONCE!
             if obs.active_seat == Seat.SELF and not self._on_self_turn:
                 self._state = self._commit_self_turn_snapshot(cur, obs)
                 return self._state
 
-            # Fast-cycle fallback: even if active_seat stayed SELF across a very fast round,
-            # detect either a strict hand shrink OR a changed opponent table snapshot!
+            # Fast-cycle fallback: even if active_seat stayed SELF across a very fast round
             if (
                 obs.active_seat == Seat.SELF
                 and self._on_self_turn
@@ -538,7 +605,6 @@ class GameStateTracker:
                     self._state = self._commit_self_turn_snapshot(cur, obs)
                     return self._state
 
-            # While waiting on opponents (not SELF's turn), just reflect active_seat without duplicating history
             if obs.active_seat != cur.active_seat:
                 self._state = GameState(
                     phase=cur.phase,

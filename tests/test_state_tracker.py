@@ -510,3 +510,77 @@ def test_opponent_rocket_auto_pass_is_committed_immediately():
     assert s_self.play_history[3].cards == (Rank.THREE, Rank.THREE)
     assert s_self.hand_counts[Seat.LEFT] == 16
     assert s_self.last_move is not None and s_self.last_move.cards == (Rank.THREE, Rank.THREE)
+
+
+def test_opponent_unbeatable_bomb_and_high_pair_auto_pass_committed_immediately():
+    tracker = GameStateTracker(debounce_frames=2)
+    # SELF has weak 17 cards (cannot beat 2-2 or A-A-A-A)
+    weak_hand = (
+        Rank.K, Rank.Q, Rank.Q, Rank.J, Rank.J, Rank.TEN, Rank.TEN,
+        Rank.NINE, Rank.EIGHT, Rank.SEVEN, Rank.SIX, Rank.SIX,
+        Rank.FIVE, Rank.FIVE, Rank.FOUR, Rank.THREE, Rank.THREE,
+    )
+    _feed(
+        tracker,
+        FrameObservation(
+            my_hand=weak_hand,
+            bottom_cards=(Rank.A, Rank.TWO, Rank.TWO),
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.LEFT,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+
+    # 1. LEFT plays A-A-A-A (Bomb); SELF & RIGHT auto-pass without SELF ever getting btn_play!
+    s_bomb = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=weak_hand,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: (Rank.A, Rank.A, Rank.A, Rank.A)},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.RIGHT,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    assert s_bomb.remaining_cards[Rank.A] == 0
+    assert s_bomb.hand_counts[Seat.LEFT] == 16
+    assert s_bomb.play_history[-1].seat == Seat.LEFT
+    assert s_bomb.play_history[-1].cards == (Rank.A, Rank.A, Rank.A, Rank.A)
+
+    # 2. LEFT's play area clears as LEFT starts free lead, then LEFT plays 5-6-7-8-9
+    _feed(
+        tracker,
+        FrameObservation(
+            my_hand=weak_hand,
+            played_cards={Seat.SELF: (), Seat.RIGHT: (), Seat.LEFT: ()},
+            pass_flags={Seat.SELF: True, Seat.RIGHT: True, Seat.LEFT: False},
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.LEFT,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    s_straight = _feed(
+        tracker,
+        FrameObservation(
+            my_hand=weak_hand,
+            played_cards={
+                Seat.SELF: (),
+                Seat.RIGHT: (),
+                Seat.LEFT: (Rank.FIVE, Rank.SIX, Rank.SEVEN, Rank.EIGHT, Rank.NINE),
+            },
+            landlord_seat=Seat.LEFT,
+            active_seat=Seat.SELF,
+            ui_phase_hint=GamePhase.PLAYING,
+        ),
+    )
+    # History must have: LEFT:AAAA -> SELF:PASS -> RIGHT:PASS -> LEFT:56789 (4 records, zero duplicates!)
+    assert len(s_straight.play_history) == 4
+    assert s_straight.play_history[0].cards == (Rank.A,) * 4
+    assert s_straight.play_history[1].seat == Seat.SELF and s_straight.play_history[1].is_pass
+    assert s_straight.play_history[2].seat == Seat.RIGHT and s_straight.play_history[2].is_pass
+    assert s_straight.play_history[3].seat == Seat.LEFT
+    assert s_straight.play_history[3].cards == (Rank.FIVE, Rank.SIX, Rank.SEVEN, Rank.EIGHT, Rank.NINE)
+    assert s_straight.hand_counts[Seat.LEFT] == 11
+    assert s_straight.last_move is not None and s_straight.last_move.cards == (
+        Rank.FIVE, Rank.SIX, Rank.SEVEN, Rank.EIGHT, Rank.NINE
+    )
